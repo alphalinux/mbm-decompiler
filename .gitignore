@@ -1,0 +1,5 @@
+/output/
+/target/
+*.o
+*.elf
+/mbm_v2_7_7.bin

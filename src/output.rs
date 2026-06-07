@@ -1,0 +1,560 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Output generation: firmware.nasm, firmware.lds, Makefile.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as FmtWrite;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use capstone::prelude::*;
+
+use crate::annotations::Annotations;
+use crate::discover::build_insn_map;
+use crate::firmware::Firmware;
+use crate::format::{
+    SymbolMap, escape_for_nasm, format_data_word, format_instruction, label_for_va, sanitize_sym,
+};
+use crate::vxworks::{SYM_TYPE_BSS, Symbol, SymtabEntry};
+use crate::x86::{
+    find_absolute_mem_ref, find_va_immediate, get_branch_target, is_call, is_conditional_branch,
+    nasm_re_encodes_identically,
+};
+
+pub struct OutputContext<'a> {
+    pub fw: &'a Firmware,
+    pub symbols: &'a BTreeMap<u32, Symbol>,
+    pub symtab_entries: &'a BTreeMap<usize, SymtabEntry>,
+    pub name_strings: &'a BTreeMap<u32, String>,
+    pub code_offsets: &'a BTreeSet<usize>,
+    pub annotations: &'a Annotations,
+    pub cs: &'a Capstone,
+}
+
+/// Generate all output files into `out_dir`.
+pub fn generate_output(ctx: &OutputContext, out_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(out_dir).context("create output dir")?;
+
+    let asm_path = out_dir.join("firmware.nasm");
+    let lds_path = out_dir.join("firmware.lds");
+    let mk_path = out_dir.join("Makefile");
+
+    write_asm(ctx, &asm_path)?;
+    write_lds(&lds_path)?;
+    write_makefile(&mk_path)?;
+
+    println!("Generated: {}", asm_path.display());
+    println!("Generated: {}", lds_path.display());
+    println!("Generated: {}", mk_path.display());
+
+    Ok(())
+}
+
+// ─── assembly ────────────────────────────────────────────────────────────────
+
+/// Emit `slice` as `db`/`dd` directives, substituting any known firmware VA
+/// appearing as a 4-byte little-endian value in the instruction bytes with a
+/// `dd symbol` reference. Used for instructions that NASM would not
+/// re-encode to the original firmware bytes.
+fn emit_raw_with_syms(
+    slice: &[u8],
+    cs: &Capstone,
+    insn: &capstone::Insn,
+    sym: &SymbolMap,
+    comment: &str,
+    out: &mut String,
+) {
+    let mem_va = find_absolute_mem_ref(cs, insn, |v| sym.is_known_va(v));
+    let imm_va = find_va_immediate(cs, insn, |v| sym.is_known_va(v));
+    let addr_va = mem_va.or(imm_va);
+
+    let va_pos: Option<usize> = addr_va.and_then(|va| {
+        let bytes = va.to_le_bytes();
+        slice.windows(4).position(|w| w == bytes)
+    });
+
+    let mut first_line = true;
+    let emit_comment = |line: &mut String, cmt: &str| {
+        if !cmt.is_empty() {
+            write!(line, "  ; {cmt}").unwrap();
+        }
+    };
+
+    if let Some(pos) = va_pos {
+        let va = addr_va.unwrap();
+        let sym_name = sym.name_for(va).unwrap_or_else(|| format!("{va:#010x}"));
+
+        if pos > 0 {
+            let hex: Vec<String> = slice[..pos].iter().map(|b| format!("{b:#04x}")).collect();
+            let mut line = format!("\tdb\t{}", hex.join(", "));
+            if first_line {
+                emit_comment(&mut line, comment);
+                first_line = false;
+            }
+            writeln!(out, "{line}").unwrap();
+        }
+        {
+            let mut line = format!("\tdd\t{sym_name}");
+            if first_line {
+                emit_comment(&mut line, comment);
+                first_line = false;
+            }
+            writeln!(out, "{line}").unwrap();
+        }
+        if pos + 4 < slice.len() {
+            let hex: Vec<String> = slice[pos + 4..]
+                .iter()
+                .map(|b| format!("{b:#04x}"))
+                .collect();
+            let mut line = format!("\tdb\t{}", hex.join(", "));
+            if first_line {
+                emit_comment(&mut line, comment);
+            }
+            writeln!(out, "{line}").unwrap();
+        }
+    } else {
+        let hex: Vec<String> = slice.iter().map(|b| format!("{b:#04x}")).collect();
+        let mut line = format!("\tdb\t{}", hex.join(", "));
+        emit_comment(&mut line, comment);
+        writeln!(out, "{line}").unwrap();
+    }
+}
+
+#[inline]
+fn read_u32_le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
+    let mut out = String::with_capacity(64 * 1024 * 1024);
+
+    // Bootstrap with an empty auto_labels set to collect branch targets.
+    let bootstrap_map = SymbolMap {
+        by_va: ctx.symbols,
+        labels: &ctx.annotations.labels,
+        auto_labels: &BTreeSet::new(),
+        name_strings: ctx.name_strings,
+    };
+    let mut auto_labels = collect_branch_targets(ctx, &bootstrap_map);
+    // Also label firmware VAs that appear as .long values in data regions
+    // (function pointer tables, vtable entries, etc.) but have no symbol or
+    // branch-target label yet.
+    collect_data_pointer_targets(ctx, &bootstrap_map, &mut auto_labels);
+
+    let sym_map = SymbolMap {
+        by_va: ctx.symbols,
+        labels: &ctx.annotations.labels,
+        auto_labels: &auto_labels,
+        name_strings: ctx.name_strings,
+    };
+
+    // symtab_entries is already keyed by content offset; use it directly.
+    let symtab_by_off = ctx.symtab_entries;
+
+    writeln!(out, "; vim: ft=nasm").unwrap();
+    writeln!(out, "; firmware.nasm: generated by mbm-decompiler").unwrap();
+    writeln!(
+        out,
+        "; Do not edit: regenerate with `cargo run -- <firmware.bin>`"
+    )
+    .unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "BITS 32").unwrap();
+    writeln!(out).unwrap();
+    // VxWorks symbol table entry macro: 16-byte struct (name_ptr, value, type_word, last).
+    writeln!(out, "VXSYM_TEXT\tequ 0x00050000").unwrap();
+    writeln!(out, "VXSYM_DATA\tequ 0x00070000").unwrap();
+    writeln!(out, "VXSYM_BSS\tequ 0x00090000").unwrap();
+    writeln!(out, "%macro VXSYM 4").unwrap();
+    writeln!(out, "\tdd\t%1").unwrap();
+    writeln!(out, "\tdd\t%2").unwrap();
+    writeln!(out, "\tdd\t%3").unwrap();
+    writeln!(out, "\tdd\t%4").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
+    // BSS symbols live in RAM (outside firmware image); define as absolute equates
+    // so VXSYM entries and data dd references can use their names.
+    let mut bss_syms: Vec<&Symbol> = ctx
+        .symbols
+        .values()
+        .filter(|s| s.sym_type == SYM_TYPE_BSS)
+        .collect();
+    bss_syms.sort_by_key(|s| s.va);
+    if !bss_syms.is_empty() {
+        writeln!(out, "; BSS symbols (RAM addresses, outside firmware image)").unwrap();
+        for s in &bss_syms {
+            writeln!(out, "{}\tequ {:#010x}", sanitize_sym(&s.name), s.va).unwrap();
+        }
+        writeln!(out).unwrap();
+    }
+
+    writeln!(out, "section .text align=1").unwrap();
+    writeln!(out).unwrap();
+
+    // Build the instruction-length map for code offsets.
+    let insn_map = build_insn_map(ctx.cs, ctx.fw, ctx.code_offsets);
+
+    let content = &ctx.fw.content;
+    let len = content.len();
+    let mut off = 0usize;
+
+    while off < len {
+        let va = ctx.fw.offset_to_va(off);
+
+        if let Some(sym) = ctx.symbols.get(&va) {
+            let raw_name = ctx.annotations.function_name(va, &sym.name);
+            let name = sanitize_sym(raw_name);
+            writeln!(out).unwrap();
+
+            if let Some(desc) = ctx
+                .annotations
+                .functions
+                .get(&va)
+                .and_then(|f| f.description.as_deref())
+            {
+                writeln!(out, "; {name}: {desc}").unwrap();
+            } else {
+                writeln!(out, "; {name} [{va:#010x}]").unwrap();
+            }
+
+            writeln!(out, "global\t{name}").unwrap();
+            writeln!(out, "{name}:").unwrap();
+        } else if sym_map.auto_labels.contains(&va) {
+            // Branch target: use annotation label if present, else auto-generate.
+            let name = sym_map.name_for(va).unwrap_or_else(|| label_for_va(va));
+            writeln!(out, "{}:", name).unwrap();
+        } else if ctx.annotations.labels.contains_key(&va) {
+            // Annotation-label-only VA (not a VxWorks symbol, not an auto label):
+            // still needs its definition emitted.
+            let name = sanitize_sym(ctx.annotations.labels.get(&va).unwrap());
+            writeln!(out, "{}:", name).unwrap();
+        } else if sym_map.name_strings.contains_key(&va) {
+            // Name string label: emit here so the label is defined even when
+            // has_label_inside prevents the .asciz emitter from running.
+            let lbl = sym_map.name_for(va).unwrap();
+            writeln!(out, "{}:", lbl).unwrap();
+        }
+
+        // ── Annotation comment ─────────────────────────────────────────────
+        if let Some(cmt) = ctx.annotations.comment(va) {
+            writeln!(out, "\t; {cmt}").unwrap();
+        }
+
+        if let Some(&insn_len) = insn_map.get(&off) {
+            // Code: disassemble and emit, unless a label falls inside the instruction's
+            // bytes; that would make the label unreachable.
+            if !has_label_inside(off, insn_len, ctx, &sym_map) {
+                let slice = &content[off..off + insn_len];
+                if let Ok(insns) = ctx.cs.disasm_count(slice, va as u64, 1) {
+                    if let Some(insn) = insns.iter().next() {
+                        let formatted = format_instruction(ctx.cs, &insn, &sym_map, slice);
+                        let raw_hex: String = slice
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if nasm_re_encodes_identically(slice, insn.address() as u32) {
+                            writeln!(out, "{formatted:<60} ; {raw_hex}").unwrap();
+                        } else {
+                            // NASM would re-encode differently (shorter, prefix-swap,
+                            // opcode alias, etc.). Emit original bytes verbatim.
+                            emit_raw_with_syms(slice, ctx.cs, &insn, &sym_map, &raw_hex, &mut out);
+                        }
+                        off += insn_len;
+                        continue;
+                    }
+                }
+            }
+            // Label inside instruction: emit ALL insn_len bytes as db, injecting
+            // intermediate labels at the exact byte positions. This guarantees the
+            // outer instruction contributes exactly insn_len bytes; if we fell back
+            // to the byte-at-a-time loop the inner BFS instruction might extend past
+            // the outer boundary, consuming bytes from the next instruction.
+            for k in 0..insn_len {
+                let inner_va = ctx.fw.offset_to_va(off + k);
+                if k > 0 {
+                    // The label at k=0 was already emitted by the top-of-loop block.
+                    if let Some(s) = ctx.symbols.get(&inner_va) {
+                        let raw_name = ctx.annotations.function_name(inner_va, &s.name);
+                        let name = sanitize_sym(raw_name);
+                        writeln!(out, "\nglobal\t{name}").unwrap();
+                        writeln!(out, "{name}:").unwrap();
+                    } else if let Some(lname) = ctx.annotations.labels.get(&inner_va) {
+                        writeln!(out, "{}:", sanitize_sym(lname)).unwrap();
+                    } else if sym_map.auto_labels.contains(&inner_va) {
+                        writeln!(out, "{}:", label_for_va(inner_va)).unwrap();
+                    }
+                    if let Some(cmt) = ctx.annotations.comment(inner_va) {
+                        writeln!(out, "\t; {cmt}").unwrap();
+                    }
+                }
+                emit_byte(content[off + k], &mut out);
+            }
+            off += insn_len;
+            continue;
+        } else {
+            // Symtab entry: 16-byte VxWorks symbol record.
+            if let Some(entry) = symtab_by_off.get(&off)
+                && off + 16 <= len
+                && !has_label_inside(off, 16, ctx, &sym_map)
+            {
+                let type_arg = match entry.type_word {
+                    0x0005_0000 => "VXSYM_TEXT".to_string(),
+                    0x0007_0000 => "VXSYM_DATA".to_string(),
+                    0x0009_0000 => "VXSYM_BSS".to_string(),
+                    other => format!("{other:#010x}"),
+                };
+                let name_ptr_arg = sym_map
+                    .name_for(entry.name_ptr)
+                    .unwrap_or_else(|| format!("{:#010x}", entry.name_ptr));
+                let value_name = sym_map
+                    .name_for(entry.value)
+                    .unwrap_or_else(|| format!("{:#010x}", entry.value));
+                let last_arg = if entry.last_word == 0 {
+                    "0".to_string()
+                } else {
+                    sym_map
+                        .name_for(entry.last_word)
+                        .unwrap_or_else(|| format!("{:#010x}", entry.last_word))
+                };
+                writeln!(
+                    out,
+                    "\tVXSYM\t{name_ptr_arg}, {value_name}, {type_arg}, {last_arg}"
+                )
+                .unwrap();
+                off += 16;
+                continue;
+            }
+            // _identifier\0 string: emit as .asciz with a VA-unique label.
+            // Skip if any label falls inside the string bytes; those intermediate
+            // bytes need individual labels that .asciz would silently swallow.
+            if let Some(name) = ctx.name_strings.get(&va) {
+                let str_len = name.len() + 2; // '_' + name + NUL
+                // Label was already emitted at top of loop; only emit .asciz when
+                // no other label falls inside the string bytes.
+                if off + str_len <= len && !has_label_inside(off, str_len, ctx, &sym_map) {
+                    writeln!(out, "\tdb\t\"_{name}\", 0").unwrap();
+                    off += str_len;
+                    continue;
+                }
+            }
+            // C string literal: when code references this VA as a pointer (e.g.
+            // `push OFFSET addr` before printf), and the bytes form a valid
+            // printable C string, emit .asciz instead of a series of .longs.
+            let va_is_labeled =
+                sym_map.auto_labels.contains(&va) || ctx.annotations.labels.contains_key(&va);
+            if va_is_labeled {
+                if let Some(str_total_len) = scan_cstring(content, off) {
+                    if off + str_total_len <= len
+                        && !has_label_inside(off, str_total_len, ctx, &sym_map)
+                    {
+                        let s = escape_for_nasm(&content[off..off + str_total_len - 1]);
+                        writeln!(out, "\tdb\t{s}, 0").unwrap();
+                        off += str_total_len;
+                        continue;
+                    }
+                }
+            }
+            // Data: emit as .long if 4-byte aligned, 4 bytes available,
+            // and no symbol/label boundary falls inside the 4-byte group.
+            if off % 4 == 0 && off + 4 <= len && !has_label_inside(off, 4, ctx, &sym_map) {
+                let word = read_u32_le(content, off);
+                writeln!(out, "{}", format_data_word(va, word, &sym_map)).unwrap();
+                off += 4;
+            } else {
+                emit_byte(content[off], &mut out);
+                off += 1;
+            }
+        }
+    }
+
+    std::fs::write(path, out).with_context(|| format!("Writing {}", path.display()))
+}
+
+fn emit_byte(b: u8, out: &mut String) {
+    writeln!(out, "\tdb\t{b:#04x}").unwrap();
+}
+
+/// Scan bytes at `off` for a printable C string (ASCII 0x20–0x7e plus `\t\n\r`)
+/// terminated by NUL. Returns total byte count INCLUDING the NUL when the
+/// sequence has at least 2 content bytes; otherwise returns None.
+fn scan_cstring(content: &[u8], off: usize) -> Option<usize> {
+    let mut i = off;
+    while i < content.len() {
+        match content[i] {
+            0x00 => {
+                let content_len = i - off;
+                return if content_len >= 2 {
+                    Some(content_len + 1)
+                } else {
+                    None
+                };
+            }
+            0x09 | 0x0a | 0x0d | 0x20..=0x7e => i += 1,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// True if any symbol or label VA falls strictly inside `off+1 .. off+len`.
+/// Prevents a multi-byte directive from swallowing an unaligned label boundary.
+fn has_label_inside(off: usize, len: usize, ctx: &OutputContext, sym_map: &SymbolMap) -> bool {
+    for k in 1..len {
+        let inner_va = ctx.fw.offset_to_va(off) + k as u32;
+        if ctx.symbols.contains_key(&inner_va)
+            || ctx.annotations.labels.contains_key(&inner_va)
+            || sym_map.auto_labels.contains(&inner_va)
+            || sym_map.name_strings.contains_key(&inner_va)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Walk all code offsets, disassemble, and collect firmware VAs that need
+/// auto-generated labels:
+/// - direct branch/call targets
+/// - firmware VA immediates in non-branch instructions (push, mov, cmp, etc.)
+/// - firmware VA memory references [abs32]
+fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> BTreeSet<u32> {
+    let mut targets = BTreeSet::new();
+
+    for &off in ctx.code_offsets {
+        if off >= ctx.fw.content.len() {
+            continue;
+        }
+        let va = ctx.fw.offset_to_va(off);
+        let slice = &ctx.fw.content[off..];
+        let Ok(insns) = ctx.cs.disasm_count(slice, va as u64, 1) else {
+            continue;
+        };
+        let Some(insn) = insns.iter().next() else {
+            continue;
+        };
+
+        let mnemonic = insn.mnemonic().unwrap_or("");
+        if mnemonic == "jmp" || is_conditional_branch(&insn) || is_call(&insn) {
+            if let Some(target) = get_branch_target(ctx.cs, &insn) {
+                // Direct branch: label the target.
+                if ctx.fw.contains_va(target) && !sym_map.is_known_va(target) {
+                    targets.insert(target);
+                }
+            } else {
+                // Indirect branch (e.g. `jmp [eax*4 + table]`): label the base.
+                if let Some(target) =
+                    crate::x86::find_absolute_mem_ref(ctx.cs, &insn, |v| ctx.fw.contains_va(v))
+                {
+                    if !sym_map.is_known_va(target) {
+                        targets.insert(target);
+                    }
+                }
+            }
+        } else {
+            // Non-branch: label any firmware VA used as an immediate or memory ref.
+            if let Some(target) =
+                crate::x86::find_va_immediate(ctx.cs, &insn, |v| ctx.fw.contains_va(v))
+            {
+                if !sym_map.is_known_va(target) {
+                    targets.insert(target);
+                }
+            }
+            if let Some(target) =
+                crate::x86::find_absolute_mem_ref(ctx.cs, &insn, |v| ctx.fw.contains_va(v))
+            {
+                if !sym_map.is_known_va(target) {
+                    targets.insert(target);
+                }
+            }
+        }
+    }
+
+    targets
+}
+
+/// Walk all data (non-code) 4-byte-aligned offsets; for each word that is a
+/// firmware VA not already in `sym_map`, insert it into `targets`. Covers
+/// function-pointer tables, vtable entries, and other data-embedded code refs.
+fn collect_data_pointer_targets(
+    ctx: &OutputContext,
+    sym_map: &SymbolMap,
+    targets: &mut BTreeSet<u32>,
+) {
+    let content = &ctx.fw.content;
+    let len = content.len();
+    let mut off = 0;
+    while off + 4 <= len {
+        if !ctx.code_offsets.contains(&off) {
+            let word = read_u32_le(content, off);
+            if ctx.fw.contains_va(word) && !sym_map.is_known_va(word) && !targets.contains(&word) {
+                targets.insert(word);
+            }
+        }
+        off += 4;
+    }
+}
+
+// ─── linker script ───────────────────────────────────────────────────────────
+
+fn write_lds(path: &Path) -> Result<()> {
+    let lds = format!(
+        r#"/* firmware.lds: generated by mbm-decompiler */
+OUTPUT_FORMAT("elf32-i386")
+OUTPUT_ARCH(i386)
+
+SECTIONS {{
+    . = {:#010x};
+    .text : {{
+        *(.text)
+    }}
+}}
+"#,
+        crate::firmware::BASE_VA
+    );
+    std::fs::write(path, lds).with_context(|| format!("Writing {}", path.display()))
+}
+
+// ─── Makefile ─────────────────────────────────────────────────────────────────
+
+fn write_makefile(path: &Path) -> Result<()> {
+    let mk = r#"# Makefile: generated by mbm-decompiler
+# Usage:
+#   make                assemble and link firmware_content.bin
+#   make check          verify firmware.bin is bit-identical to original
+#   make firmware.bin   build patched firmware image
+#   make clean          remove generated build artifacts
+
+NASM     := nasm
+LD       := ld
+OBJCOPY  := objcopy
+PYTHON   := python3
+
+FIRMWARE_ORIG ?= ../mbm_v2_7_7.bin
+
+firmware_content.bin: firmware.o firmware.lds
+	$(LD) -m elf_i386 -T firmware.lds -o firmware.elf firmware.o
+	$(OBJCOPY) -O binary --only-section=.text firmware.elf $@
+	@echo "Content: $$(stat -c%s $@) bytes"
+
+firmware.o: firmware.nasm
+	$(NASM) -f elf32 -o $@ $<
+
+firmware.bin: firmware_content.bin
+	$(PYTHON) ../tools/add_header.py $(FIRMWARE_ORIG) firmware_content.bin $@
+
+check: firmware.bin
+	@if cmp -s firmware.bin $(FIRMWARE_ORIG); then \
+		echo "PASS: bit-identical to $(FIRMWARE_ORIG)"; \
+	else \
+		echo "FAIL: differs from $(FIRMWARE_ORIG)"; \
+		cmp firmware.bin $(FIRMWARE_ORIG) | head -5; \
+		exit 1; \
+	fi
+
+clean:
+	rm -f firmware.o firmware.elf firmware_content.bin firmware.bin
+
+.PHONY: check clean
+"#;
+    std::fs::write(path, mk).with_context(|| format!("Writing {}", path.display()))
+}

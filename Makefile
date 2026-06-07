@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Makefile: mbm-decompiler top-level build driver
+#
+# Usage:
+#   make              decompile, assemble, check
+#   make decompile    run decompiler → output/firmware.nasm
+#   make assemble     assemble output/firmware.nasm → output/firmware_content.bin
+#   make check        byte-exact comparison against the original image
+#   make firmware.bin build patched firmware image (header + content)
+#   make clean        remove generated build artifacts
+#   make distclean    also remove Rust build artifacts
+
+FIRMWARE    ?= ../GS1280/mbm_v2_7_7.bin
+OUTPUT_DIR  := output
+CARGO       := cargo
+
+.PHONY: all decompile assemble check firmware.bin clean distclean
+
+all: check
+
+$(OUTPUT_DIR)/firmware.nasm: $(FIRMWARE)
+	$(CARGO) run -- $(FIRMWARE) --output $(OUTPUT_DIR)
+
+decompile: $(OUTPUT_DIR)/firmware.nasm
+
+$(OUTPUT_DIR)/firmware_content.bin: $(OUTPUT_DIR)/firmware.nasm
+	$(MAKE) -C $(OUTPUT_DIR) firmware_content.bin
+
+assemble: $(OUTPUT_DIR)/firmware_content.bin
+
+check: $(OUTPUT_DIR)/firmware_content.bin
+	$(MAKE) -C $(OUTPUT_DIR) check FIRMWARE_ORIG=$(abspath $(FIRMWARE))
+
+firmware.bin: $(OUTPUT_DIR)/firmware_content.bin
+	$(MAKE) -C $(OUTPUT_DIR) firmware.bin FIRMWARE_ORIG=$(abspath $(FIRMWARE))
+
+clean:
+	$(MAKE) -C $(OUTPUT_DIR) clean
+
+distclean: clean
+	$(CARGO) clean
