@@ -257,7 +257,8 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                         } else {
                             // NASM would re-encode differently (shorter, prefix-swap,
                             // opcode alias, etc.). Emit original bytes verbatim.
-                            emit_raw_with_syms(slice, ctx.cs, &insn, &sym_map, &raw_hex, &mut out);
+                            let cmt = format!("{}  [{}]", formatted.trim(), raw_hex);
+                            emit_raw_with_syms(slice, ctx.cs, &insn, &sym_map, &cmt, &mut out);
                         }
                         off += insn_len;
                         continue;
