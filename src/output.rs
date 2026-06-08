@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use capstone::prelude::*;
 
 use crate::annotations::Annotations;
-use crate::discover::build_insn_map;
+use crate::discover::{build_insn_map, padding_nop_len};
 use crate::firmware::Firmware;
 use crate::format::{
     SymbolMap, escape_for_nasm, format_data_word, format_instruction, label_for_va, sanitize_sym,
@@ -488,6 +488,59 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
 
             // Alignment NOP patterns in data regions (gap-filling didn't reach these).
             {
+                // NOP1 run: 0x90 × N. Compress to `times N nop` when N > 1.
+                // At 4-byte-aligned positions where the full word is a valid
+                // firmware VA, skip the NOP emitter; the 0x90 is the low byte
+                // of a data pointer, not a padding NOP. Let the dd emitter run.
+                if content[off] == 0x90 {
+                    // Defer to the dd emitter when the 0x90 is a data byte, not a
+                    // padding NOP: either it's the low byte of a firmware VA pointer,
+                    // or the dword is otherwise acceptable to the dd emitter (aligned,
+                    // no label inside, no interior NOP that reaches the boundary).
+                    let defer_to_dd = off % 4 == 0 && off + 4 <= len && {
+                        let w = read_u32_le(content, off);
+                        ctx.fw.contains_va(w)
+                            || (!has_label_inside(off, 4, ctx, &sym_map)
+                                && !(1usize..4).any(|k| {
+                                    let sl = &content[off + k..len.min(off + k + 7)];
+                                    let nl = padding_nop_len(sl);
+                                    nl > 0
+                                        && k + nl >= 4
+                                        && !has_label_inside(off + k, nl, ctx, &sym_map)
+                                }))
+                    };
+                    if !defer_to_dd {
+                        let mut z = 1usize;
+                        loop {
+                            let next = off + z;
+                            if next >= len || content[next] != 0x90 {
+                                break;
+                            }
+                            if insn_map.contains_key(&next) {
+                                break;
+                            }
+                            let nva = ctx.fw.offset_to_va(next);
+                            if ctx.symbols.contains_key(&nva)
+                                || ctx.annotations.labels.contains_key(&nva)
+                                || sym_map.auto_labels.contains(&nva)
+                                || sym_map.name_strings.contains_key(&nva)
+                            {
+                                break;
+                            }
+                            if symtab_by_off.contains_key(&next) {
+                                break;
+                            }
+                            z += 1;
+                        }
+                        if z == 1 {
+                            writeln!(out, "\tnop").unwrap();
+                        } else {
+                            writeln!(out, "\ttimes {z} nop").unwrap();
+                        }
+                        off += z;
+                        continue;
+                    }
+                }
                 let sl = &content[off..len.min(off + 7)];
                 let nop: Option<(String, usize)> = match sl {
                     [0x8d, 0x36, ..] if off + 2 <= len => Some(("NOP2".into(), 2)),
@@ -581,7 +634,21 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
 
             // Data: emit as .long if 4-byte aligned, 4 bytes available,
             // and no symbol/label boundary falls inside the 4-byte group.
-            if off % 4 == 0 && off + 4 <= len && !has_label_inside(off, 4, ctx, &sym_map) {
+            if off % 4 == 0 && off + 4 <= len && !has_label_inside(off, 4, ctx, &sym_map) && {
+                let word = read_u32_le(content, off);
+                // Always emit pointer-valued dwords even if a byte is 0x90/0x8d.
+                // For non-pointer dwords, reject only when a NOP at interior
+                // position k extends to/past the dword boundary (k + nl >= 4);
+                // that NOP will be handled by the next iteration (e.g. NOP_JMP).
+                // A lone 0x90 at k=1 or k=2 that doesn't reach the boundary is
+                // just a data byte and belongs inside the dd.
+                ctx.fw.contains_va(word)
+                    || !(1usize..4).any(|k| {
+                        let sl = &content[off + k..len.min(off + k + 7)];
+                        let nl = padding_nop_len(sl);
+                        nl > 0 && k + nl >= 4 && !has_label_inside(off + k, nl, ctx, &sym_map)
+                    })
+            } {
                 let word = read_u32_le(content, off);
                 writeln!(out, "{}", format_data_word(va, word, &sym_map)).unwrap();
                 off += 4;
@@ -614,6 +681,12 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                         && next_off + 4 <= len
                         && !has_label_inside(next_off, 4, ctx, &sym_map)
                     {
+                        break;
+                    }
+                    // Don't eat bytes that start a NOP pattern.
+                    let nsl = &content[next_off..len.min(next_off + 7)];
+                    let nl = padding_nop_len(nsl);
+                    if nl > 0 && !has_label_inside(next_off, nl, ctx, &sym_map) {
                         break;
                     }
                     batch.push(content[next_off]);
