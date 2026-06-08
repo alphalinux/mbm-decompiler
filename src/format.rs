@@ -7,6 +7,7 @@
 //! memory references.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 
 use capstone::prelude::*;
 use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
@@ -186,35 +187,27 @@ pub fn label_for_va(va: u32) -> String {
 
 /// Escape raw bytes for a NASM `db` directive.
 ///
-/// Produces a comma-separated argument list: runs of printable ASCII become
-/// `"..."` string literals; other bytes become `0xNN` numeric literals.
-/// Double-quote characters are emitted outside string literals as `0x22`.
+/// Produces a single NASM backtick string. `\\` and `` ` `` are escaped,
+/// BEL, BS, HT, LF, VT, FF and CR use their C escapes, and other
+/// non-printable bytes become `\xHH`.
 pub fn escape_for_nasm(bytes: &[u8]) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let mut run = String::new();
+    let mut s = String::with_capacity(bytes.len() + 2);
+    s.push('`');
     for &b in bytes {
         match b {
-            b'"' => {
-                if !run.is_empty() {
-                    parts.push(format!("\"{}\"", run));
-                    run.clear();
-                }
-                parts.push(format!("{b:#04x}"));
-            }
-            0x20..=0x7e => run.push(b as char),
+            b'\n' => s.push_str("\\n"),
+            b'\r' => s.push_str("\\r"),
+            b'\t' => s.push_str("\\t"),
+            b'\\' => s.push_str("\\\\"),
+            b'`' => s.push_str("\\`"),
+            0x20..=0x7e => s.push(b as char),
             _ => {
-                if !run.is_empty() {
-                    parts.push(format!("\"{}\"", run));
-                    run.clear();
-                }
-                parts.push(format!("{b:#04x}"));
+                let _ = write!(s, "\\x{b:02x}");
             }
         }
     }
-    if !run.is_empty() {
-        parts.push(format!("\"{}\"", run));
-    }
-    parts.join(", ")
+    s.push('`');
+    s
 }
 
 /// Replace the first occurrence of a hex immediate value in `s` with
