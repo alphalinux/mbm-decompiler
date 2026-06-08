@@ -340,11 +340,24 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
             }
             // C string literal: when code references this VA as a pointer (e.g.
             // `push OFFSET addr` before printf), and the bytes form a valid
-            // printable C string, emit .asciz instead of a series of .longs.
+            // printable C string, emit as db "...", 0.
+            // For labeled VAs (referenced by code): minimum 2 chars.
+            // For unlabeled VAs embedded in data: minimum 4 chars to reduce
+            // false positives from short byte coincidences.
+            // Suppress C-string detection when the 4 bytes at this aligned offset
+            // form a valid firmware VA; those are function/data pointers, not strings.
+            let looks_like_ptr = off.is_multiple_of(4)
+                && off + 4 <= len
+                && !has_label_inside(off, 4, ctx, &sym_map)
+                && {
+                    let w = read_u32_le(content, off);
+                    ctx.fw.contains_va(w)
+                };
             let va_is_labeled =
                 sym_map.auto_labels.contains(&va) || ctx.annotations.labels.contains_key(&va);
-            if va_is_labeled {
-                if let Some(str_total_len) = scan_cstring(content, off) {
+            let min_str_len = if va_is_labeled { 2 } else { 4 };
+            if !looks_like_ptr {
+                if let Some(str_total_len) = scan_cstring_min(content, off, min_str_len) {
                     if off + str_total_len <= len
                         && !has_label_inside(off, str_total_len, ctx, &sym_map)
                     {
@@ -411,14 +424,14 @@ fn emit_byte(b: u8, out: &mut String) {
 
 /// Scan bytes at `off` for a printable C string (ASCII 0x20–0x7e plus `\t\n\r`)
 /// terminated by NUL. Returns total byte count INCLUDING the NUL when the
-/// sequence has at least 2 content bytes; otherwise returns None.
-fn scan_cstring(content: &[u8], off: usize) -> Option<usize> {
+/// sequence has at least `min_content_len` content bytes; otherwise None.
+fn scan_cstring_min(content: &[u8], off: usize, min_content_len: usize) -> Option<usize> {
     let mut i = off;
     while i < content.len() {
         match content[i] {
             0x00 => {
                 let content_len = i - off;
-                return if content_len >= 2 {
+                return if content_len >= min_content_len {
                     Some(content_len + 1)
                 } else {
                     None
