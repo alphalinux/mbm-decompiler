@@ -85,10 +85,14 @@ pub fn discover_code(
     code_offsets
 }
 
+/// Largest N accepted in a jmp-over-NOP (`eb N` + N `0x90`). Padding to a
+/// 16-byte boundary is at most 15 bytes, i.e. `eb 0d` plus 13 NOPs.
+const MAX_NOP_JMP_SKIP: usize = 13;
+
 /// If `bytes` starts with a known alignment-NOP sequence, return its byte
 /// length; otherwise return 0. Only exact NOP encodings are accepted to
 /// prevent treating data bytes (C strings, jump tables, etc.) as padding.
-fn padding_nop_len(bytes: &[u8]) -> usize {
+pub fn padding_nop_len(bytes: &[u8]) -> usize {
     match bytes {
         // 1-byte NOP
         [0x90, ..] => 1,
@@ -102,7 +106,30 @@ fn padding_nop_len(bytes: &[u8]) -> usize {
         [0x8d, 0xb6, 0x00, 0x00, 0x00, 0x00, ..] => 6,
         // 7-byte Diab NOP: mod=10, disp32=0, redundant SIB (index=ESP/none)
         [0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00, ..] => 7,
+        // jmp-over-NOP, for large alignment padding.
+        [0xeb, ..] => nop_jmp_len(bytes)
+            .filter(|&n| n <= 2 + MAX_NOP_JMP_SKIP)
+            .unwrap_or(0),
         _ => 0,
+    }
+}
+
+/// Total length of a jmp-over-NOP (`eb N` then N 0x90 bytes, N > 0) at the
+/// start of `bytes`: the jump skips the filler.
+pub fn nop_jmp_len(bytes: &[u8]) -> Option<usize> {
+    let [0xeb, n, rest @ ..] = bytes else {
+        return None;
+    };
+    let n = usize::from(*n);
+    (n > 0 && rest.get(..n)?.iter().all(|&b| b == 0x90)).then_some(2 + n)
+}
+
+/// Record the NOP of length `nlen` at `off`. A jmp-over-NOP also records each
+/// skipped `0x90` byte so the output emitter treats them as code, not data.
+fn push_padding_nop(offs: &mut Vec<usize>, off: usize, nlen: usize, content: &[u8]) {
+    offs.push(off);
+    if content[off] == 0xeb {
+        offs.extend(off + 2..off + nlen);
     }
 }
 
@@ -167,7 +194,7 @@ pub fn fill_padding_gaps(
             if glen == 0 {
                 break;
             }
-            gap_offs.push(cur);
+            push_padding_nop(&mut gap_offs, cur, glen, &fw.content);
             cur += glen;
         }
         if cur == gap_end {
@@ -186,10 +213,7 @@ pub fn fill_padding_gaps(
         let mut cur = gap_end;
         let mut nop_offs: Vec<usize> = Vec::new();
         loop {
-            let found = [7usize, 6, 4, 3, 2, 1].iter().copied().find(|&len| {
-                if cur < len {
-                    return false;
-                }
+            let found = (1..=cur.min(2 + MAX_NOP_JMP_SKIP)).rev().find(|&len| {
                 let start = cur - len;
                 !code_offsets.contains(&start)
                     && !extra.contains(&start)
@@ -198,7 +222,7 @@ pub fn fill_padding_gaps(
             match found {
                 Some(len) => {
                     cur -= len;
-                    nop_offs.push(cur);
+                    push_padding_nop(&mut nop_offs, cur, len, &fw.content);
                 }
                 None => break,
             }

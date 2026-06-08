@@ -188,6 +188,31 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     writeln!(out, "\tdd\t%4").unwrap();
     writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
+    // Diab Data alignment NOPs. Using macros makes the intent clear and allows
+    // grep/analysis tools to identify padding without decoding bytes.
+    // NOP4/NOP7 additionally require macros because their redundant SIB byte
+    // (index=ESP/none) cannot be expressed in standard NASM syntax.
+    writeln!(out, "%macro NOP2 0").unwrap();
+    writeln!(out, "\tdb\t0x8d, 0x36").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out, "%macro NOP3 0").unwrap();
+    writeln!(out, "\tdb\t0x8d, 0x76, 0x00").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out, "%macro NOP4 0").unwrap();
+    writeln!(out, "\tdb\t0x8d, 0x74, 0x26, 0x00").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out, "%macro NOP6 0").unwrap();
+    writeln!(out, "\tdb\t0x8d, 0xb6, 0x00, 0x00, 0x00, 0x00").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out, "%macro NOP7 0").unwrap();
+    writeln!(out, "\tdb\t0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out, "%macro NOP_JMP 1").unwrap();
+    writeln!(out, "\tjmp short %%nop_end").unwrap();
+    writeln!(out, "\ttimes %1 nop").unwrap();
+    writeln!(out, "%%nop_end:").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
     // BSS symbols live in RAM (outside firmware image); define as absolute equates
     // so VXSYM entries and data dd references can use their names.
     let bss_syms = (ctx.symbols.values())
@@ -299,6 +324,38 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                 let slice = &content[off..off + insn_len];
                 if let Ok(insns) = ctx.cs.disasm_count(slice, va as u64, 1) {
                     if let Some(insn) = insns.iter().next() {
+                        // Alignment NOPs: emit via macro for clarity.
+                        let nop_macro = match slice {
+                            [0x8d, 0x36] => Some("NOP2".to_string()),
+                            [0x8d, 0x76, 0x00] => Some("NOP3".to_string()),
+                            [0x8d, 0x74, 0x26, 0x00] => Some("NOP4".to_string()),
+                            [0x8d, 0xb6, 0x00, 0x00, 0x00, 0x00] => Some("NOP6".to_string()),
+                            [0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00] => Some("NOP7".to_string()),
+                            _ => None,
+                        };
+                        if let Some(m) = nop_macro {
+                            writeln!(out, "\t{m}").unwrap();
+                            off += insn_len;
+                            last_was_code = true;
+                            continue;
+                        }
+                        // NOP_JMP: `jmp short +N` where all N bytes after the jump
+                        // are 0x90 NOPs already in code_offsets (gap-filled).
+                        if let [0xeb, n] = slice {
+                            let n = *n as usize;
+                            let total = 2 + n;
+                            if n > 0
+                                && off + total <= content.len()
+                                && !has_label_inside(off, total, ctx, &sym_map)
+                                && content[off + 2..off + total].iter().all(|&b| b == 0x90)
+                                && (off + 2..off + total).all(|o| insn_map.contains_key(&o))
+                            {
+                                writeln!(out, "\tNOP_JMP {n}").unwrap();
+                                off += total;
+                                last_was_code = true;
+                                continue;
+                            }
+                        }
                         let formatted = format_instruction(ctx.cs, &insn, &sym_map, slice);
                         let raw_hex: String = slice
                             .iter()
@@ -424,6 +481,44 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                         let s = escape_for_nasm(&content[off..off + str_total_len - 1]);
                         writeln!(out, "\tdb\t{s}, 0").unwrap();
                         off += str_total_len;
+                        continue;
+                    }
+                }
+            }
+
+            // Alignment NOP patterns in data regions (gap-filling didn't reach these).
+            {
+                let sl = &content[off..len.min(off + 7)];
+                let nop: Option<(String, usize)> = match sl {
+                    [0x8d, 0x36, ..] if off + 2 <= len => Some(("NOP2".into(), 2)),
+                    [0x8d, 0x76, 0x00, ..] if off + 3 <= len => Some(("NOP3".into(), 3)),
+                    [0x8d, 0x74, 0x26, 0x00, ..] if off + 4 <= len => Some(("NOP4".into(), 4)),
+                    [0x8d, 0xb6, 0x00, 0x00, 0x00, 0x00, ..] if off + 6 <= len => {
+                        Some(("NOP6".into(), 6))
+                    }
+                    [0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00, ..] if off + 7 <= len => {
+                        Some(("NOP7".into(), 7))
+                    }
+                    _ => None,
+                };
+                if let Some((m, n)) = nop {
+                    if !has_label_inside(off, n, ctx, &sym_map) {
+                        writeln!(out, "\t{m}").unwrap();
+                        off += n;
+                        continue;
+                    }
+                }
+                // jmp-over-NOP: `eb N` followed by N 0x90 bytes.
+                if let [0xeb, n, ..] = &content[off..] {
+                    let n = *n as usize;
+                    let total = 2 + n;
+                    if n > 0
+                        && off + total <= len
+                        && content[off + 2..off + total].iter().all(|&b| b == 0x90)
+                        && !has_label_inside(off, total, ctx, &sym_map)
+                    {
+                        writeln!(out, "\tNOP_JMP {n}").unwrap();
+                        off += total;
                         continue;
                     }
                 }
