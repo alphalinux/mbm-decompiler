@@ -406,6 +406,61 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                 }
             }
 
+            // Zero-padding run: compress N consecutive 0x00 bytes to `times N db 0x00`.
+            if content[off] == 0x00 {
+                let mut z = 1usize;
+                loop {
+                    let next = off + z;
+                    if next >= len || content[next] != 0x00 {
+                        break;
+                    }
+                    if insn_map.contains_key(&next) {
+                        break;
+                    }
+                    let nva = ctx.fw.offset_to_va(next);
+                    if ctx.symbols.contains_key(&nva)
+                        || ctx.annotations.labels.contains_key(&nva)
+                        || sym_map.auto_labels.contains(&nva)
+                        || sym_map.name_strings.contains_key(&nva)
+                    {
+                        break;
+                    }
+                    if symtab_by_off.contains_key(&next) {
+                        break;
+                    }
+                    // Stop before a 4-byte-aligned dword that is a firmware VA pointer;
+                    // its low byte may be 0x00 but it is not part of the zero run.
+                    if next.is_multiple_of(4) && next + 4 <= len {
+                        let w = read_u32_le(content, next);
+                        if ctx.fw.contains_va(w) {
+                            break;
+                        }
+                    }
+                    z += 1;
+                }
+                if z >= 4 {
+                    if off.is_multiple_of(4) {
+                        // Emit aligned portion as dd 0x00000000, remainder as db.
+                        let dwords = z / 4;
+                        let rem = z % 4;
+                        if dwords == 1 {
+                            writeln!(out, "\tdd\t0x00000000").unwrap();
+                        } else {
+                            writeln!(out, "\ttimes {dwords} dd\t0x00000000").unwrap();
+                        }
+                        if rem == 1 {
+                            writeln!(out, "\tdb\t0x00").unwrap();
+                        } else if rem > 1 {
+                            writeln!(out, "\ttimes {rem} db\t0x00").unwrap();
+                        }
+                    } else {
+                        writeln!(out, "\ttimes {z} db\t0x00").unwrap();
+                    }
+                    off += z;
+                    continue;
+                }
+            }
+
             // Data: emit as .long if 4-byte aligned, 4 bytes available,
             // and no symbol/label boundary falls inside the 4-byte group.
             if off % 4 == 0 && off + 4 <= len && !has_label_inside(off, 4, ctx, &sym_map) {
