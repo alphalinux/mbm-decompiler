@@ -806,8 +806,19 @@ fn collect_data_pointer_targets(
     while off + 4 <= len {
         if !ctx.code_offsets.contains(&off) {
             let word = read_u32_le(content, off);
-            if ctx.fw.contains_va(word) && !sym_map.is_known_va(word) && !targets.contains(&word) {
-                targets.insert(word);
+            if ctx.fw.contains_va(word) {
+                // Treat as a firmware pointer; do not apply cstring heuristic.
+                // Pointer bytes can coincidentally be printable ASCII.
+                if !sym_map.is_known_va(word) && !targets.contains(&word) {
+                    targets.insert(word);
+                }
+            } else {
+                // Not a firmware VA; skip cstring spans to avoid treating their
+                // printable bytes as pointer targets on subsequent 4-byte steps.
+                if let Some(str_len) = scan_cstring_min(content, off, 2) {
+                    off += (str_len + 3) & !3;
+                    continue;
+                }
             }
         }
         off += 4;
