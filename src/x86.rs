@@ -97,21 +97,6 @@ pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
         }
     }
 
-    // Case 5: segment-override prefix(es) before a short branch (Jcc rel8 / jmp short).
-    // NasmFormatter strips segment overrides from branch instructions (meaningless there);
-    // NASM assembles to 2 bytes. iced encoder preserves one prefix, so the fallback
-    // encoder over-estimates. Count leading prefixes; if a short branch follows, return 2.
-    {
-        let seg_pfx: &[u8] = &[0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65];
-        let mut pfx = 0;
-        while pfx < bytes.len() && seg_pfx.contains(&bytes[pfx]) {
-            pfx += 1;
-        }
-        if pfx > 0 && pfx + 2 <= bytes.len() && matches!(bytes[pfx], 0x70..=0x7f | 0xeb) {
-            return 2;
-        }
-    }
-
     // Case 6: `push imm32` (opcode 0x68) where imm32 fits in a signed imm8.
     // NASM uses the 2-byte `6a imm8` form, saving 3 bytes.
     if bytes.len() >= 5 && bytes[0] == 0x68 {
@@ -237,30 +222,27 @@ pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
         }
     }
 
-    // Case 12: segment-override or address-size prefix (0x67) before an instruction
-    // that has no explicit memory operand. NasmFormatter strips such prefixes;
-    // NASM assembles without them. iced encoder preserves them.
+    // Case 12: address-size prefix (0x67) before an instruction that has no explicit
+    // memory operand. The iced decoder loses the 0x67 (no Instruction field for it),
+    // so NasmFormatter cannot emit it and NASM assembles without it.
+    // Segment overrides need no case here: NasmFormatter emits them with
+    // show_useless_prefixes=true.
+    // Skip string instructions where 0x67 changes address size (meaningful there).
     {
-        const SEG_OR_ASIZE: &[u8] = &[0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x67];
         let mut pfx = 0;
-        while pfx < bytes.len() && SEG_OR_ASIZE.contains(&bytes[pfx]) {
+        while pfx < bytes.len() && bytes[pfx] == 0x67 {
             pfx += 1;
         }
         if pfx > 0 {
-            // Exclude string instructions where the segment prefix IS meaningful
-            // (it overrides the source segment DS:ESI → seg:ESI). NasmFormatter
-            // preserves the prefix for these; NASM assembles with it.
-            // OUTS (6e/6f), MOVS (a4/a5), CMPS (a6/a7), LODS (ac/ad).
-            // Also handle the 66h operand-size variant (e.g. 2e 66 ad = cs lodsw).
-            const SRC_SEG_OPS: &[u8] = &[0x6e, 0x6f, 0xa4, 0xa5, 0xa6, 0xa7, 0xac, 0xad];
+            // Exclude string instructions (6e/6f, a4–a7, ac/ad): 0x67 on these
+            // changes SI/DI addressing size and is not a useless prefix.
+            const SRC_ADDR_OPS: &[u8] = &[0x6e, 0x6f, 0xa4, 0xa5, 0xa6, 0xa7, 0xac, 0xad];
             let first_op = if pfx < bytes.len() && bytes[pfx] == 0x66 {
                 bytes.get(pfx + 1).copied()
             } else {
                 bytes.get(pfx).copied()
             };
-            if first_op.map_or(false, |b| SRC_SEG_OPS.contains(&b)) {
-                // Prefix is meaningful; do not strip.
-            } else {
+            if !first_op.map_or(false, |b| SRC_ADDR_OPS.contains(&b)) {
                 let mut dec = Decoder::with_ip(32, &bytes[pfx..], 0, DecoderOptions::NONE);
                 let insn = dec.decode();
                 if !insn.is_invalid() {

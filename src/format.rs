@@ -94,6 +94,7 @@ fn format_with_nasm(bytes: &[u8], va: u64) -> String {
     formatter.options_mut().set_uppercase_hex(false);
     formatter.options_mut().set_hex_prefix("0x");
     formatter.options_mut().set_hex_suffix("");
+    formatter.options_mut().set_show_useless_prefixes(true);
     let mut output = String::new();
     formatter.format(&insn, &mut output);
 
