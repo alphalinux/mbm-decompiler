@@ -362,8 +362,42 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                 writeln!(out, "{}", format_data_word(va, word, &sym_map)).unwrap();
                 off += 4;
             } else {
-                emit_byte(content[off], &mut out);
-                off += 1;
+                // Batch consecutive single-byte data up to 8 per line.
+                let mut batch = vec![content[off]];
+                let mut k = 1usize;
+                while k < 8 {
+                    let next_off = off + k;
+                    if next_off >= len {
+                        break;
+                    }
+                    if insn_map.contains_key(&next_off) {
+                        break;
+                    }
+                    let next_va = ctx.fw.offset_to_va(next_off);
+                    if ctx.symbols.contains_key(&next_va)
+                        || ctx.annotations.labels.contains_key(&next_va)
+                        || sym_map.auto_labels.contains(&next_va)
+                        || sym_map.name_strings.contains_key(&next_va)
+                        || ctx.annotations.comment(next_va).is_some()
+                    {
+                        break;
+                    }
+                    if symtab_by_off.contains_key(&next_off) {
+                        break;
+                    }
+                    // Don't eat bytes that qualify as a dd word.
+                    if next_off.is_multiple_of(4)
+                        && next_off + 4 <= len
+                        && !has_label_inside(next_off, 4, ctx, &sym_map)
+                    {
+                        break;
+                    }
+                    batch.push(content[next_off]);
+                    k += 1;
+                }
+                let hex: Vec<String> = batch.iter().map(|b| format!("{b:#04x}")).collect();
+                writeln!(out, "\tdb\t{}", hex.join(", ")).unwrap();
+                off += batch.len();
             }
         }
     }
