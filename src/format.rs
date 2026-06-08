@@ -26,6 +26,8 @@ pub struct SymbolMap<'a> {
     pub auto_labels: &'a BTreeSet<u32>,
     /// VxWorks `_identifier\0` name strings: VA → identifier (without leading `_`).
     pub name_strings: &'a BTreeMap<u32, String>,
+    /// Plain `identifier\0` name strings (no leading `_`) referenced by SMV entries.
+    pub plain_name_strings: &'a BTreeMap<u32, String>,
 }
 
 impl<'a> SymbolMap<'a> {
@@ -36,11 +38,14 @@ impl<'a> SymbolMap<'a> {
         if let Some(s) = self.by_va.get(&va) {
             return Some(sanitize_sym(&s.name));
         }
-        if self.auto_labels.contains(&va) {
-            return Some(label_for_va(va));
-        }
         if let Some(n) = self.name_strings.get(&va) {
             return Some(format!("Lstr_{va:08x}_{}", sanitize_sym(n)));
+        }
+        if let Some(n) = self.plain_name_strings.get(&va) {
+            return Some(format!("Lstr_{va:08x}_{}", sanitize_sym(n)));
+        }
+        if self.auto_labels.contains(&va) {
+            return Some(label_for_va(va));
         }
         None
     }
@@ -50,6 +55,7 @@ impl<'a> SymbolMap<'a> {
             || self.labels.contains_key(&va)
             || self.auto_labels.contains(&va)
             || self.name_strings.contains_key(&va)
+            || self.plain_name_strings.contains_key(&va)
     }
 }
 

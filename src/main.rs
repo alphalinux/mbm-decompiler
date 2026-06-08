@@ -45,7 +45,8 @@ fn main() -> Result<()> {
         fw.content.len()
     );
 
-    let (symbols, symtab_entries, name_strings) = vxworks::parse_symbol_table(&fw);
+    let (symbols, symtab_entries, smv_entries, name_strings, plain_name_strings) =
+        vxworks::parse_symbol_table(&fw);
     println!("Symbols: {}", symbols.len());
 
     let annotations = annotations::Annotations::load_from_dir(&args.annotations)?;
@@ -80,7 +81,9 @@ fn main() -> Result<()> {
         fw: &fw,
         symbols: &symbols,
         symtab_entries: &symtab_entries,
+        smv_entries: &smv_entries,
         name_strings: &name_strings,
+        plain_name_strings: &plain_name_strings,
         code_offsets: &code_offsets,
         annotations: &annotations,
         cs: &cs,
@@ -112,7 +115,9 @@ fn main() -> Result<()> {
         fw: &fw,
         symbols: &symbols,
         symtab_entries: &symtab_entries,
+        smv_entries: &smv_entries,
         name_strings: &name_strings,
+        plain_name_strings: &plain_name_strings,
         code_offsets: &code_offsets,
         annotations: &annotations,
         cs: &cs,

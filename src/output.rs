@@ -14,7 +14,7 @@ use crate::firmware::Firmware;
 use crate::format::{
     SymbolMap, escape_for_nasm, format_data_word, format_instruction, label_for_va, sanitize_sym,
 };
-use crate::vxworks::{SYM_TYPE_BSS, Symbol, SymtabEntry};
+use crate::vxworks::{SYM_TYPE_BSS, SmvEntry, Symbol, SymtabEntry};
 use crate::x86::{
     find_absolute_mem_ref, find_va_immediate, get_branch_target, is_call, is_conditional_branch,
     nasm_re_encodes_identically,
@@ -24,7 +24,9 @@ pub struct OutputContext<'a> {
     pub fw: &'a Firmware,
     pub symbols: &'a BTreeMap<u32, Symbol>,
     pub symtab_entries: &'a BTreeMap<usize, SymtabEntry>,
+    pub smv_entries: &'a BTreeMap<usize, SmvEntry>,
     pub name_strings: &'a BTreeMap<u32, String>,
+    pub plain_name_strings: &'a BTreeMap<u32, String>,
     pub code_offsets: &'a BTreeSet<usize>,
     pub annotations: &'a Annotations,
     pub cs: &'a Capstone,
@@ -148,10 +150,12 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
         labels: &ctx.annotations.labels,
         auto_labels: ctx.auto_labels,
         name_strings: ctx.name_strings,
+        plain_name_strings: ctx.plain_name_strings,
     };
 
     // symtab_entries is already keyed by content offset; use it directly.
     let symtab_by_off = ctx.symtab_entries;
+    let smv_by_off = ctx.smv_entries;
 
     let callers = collect_callers(ctx);
 
@@ -174,6 +178,21 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     writeln!(out, "\tdd\t%2").unwrap();
     writeln!(out, "\tdd\t%3").unwrap();
     writeln!(out, "\tdd\t%4").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
+    // SMV: Software Management Variable entry (24-byte struct).
+    writeln!(
+        out,
+        "; SMV: Software Management Variable entry (24-byte struct)"
+    )
+    .unwrap();
+    writeln!(out, "%macro SMV 6").unwrap();
+    writeln!(out, "\tdd\t%1").unwrap();
+    writeln!(out, "\tdd\t%2").unwrap();
+    writeln!(out, "\tdd\t%3").unwrap();
+    writeln!(out, "\tdd\t%4").unwrap();
+    writeln!(out, "\tdd\t%5").unwrap();
+    writeln!(out, "\tdd\t%6").unwrap();
     writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
     // Diab Data alignment NOPs. Using macros makes the intent clear and allows
@@ -293,7 +312,9 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
             // still needs its definition emitted.
             let name = sanitize_sym(ctx.annotations.labels.get(&va).unwrap());
             writeln!(out, "{}:", name).unwrap();
-        } else if sym_map.name_strings.contains_key(&va) {
+        } else if sym_map.name_strings.contains_key(&va)
+            || sym_map.plain_name_strings.contains_key(&va)
+        {
             // Name string label: emit here so the label is defined even when
             // has_label_inside prevents the .asciz emitter from running.
             let lbl = sym_map.name_for(va).unwrap();
@@ -398,6 +419,36 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
             }
             last_was_code = false;
 
+            // SMV entry: 24-byte software management variable record.
+            if let Some(entry) = smv_by_off.get(&off)
+                && off + 24 <= len
+                && !has_label_inside(off, 24, ctx, &sym_map)
+            {
+                let name_ptr_arg = sym_map
+                    .name_for(entry.name_ptr)
+                    .unwrap_or_else(|| format!("{:#010x}", entry.name_ptr));
+                let getter_arg = sym_map
+                    .name_for(entry.getter)
+                    .unwrap_or_else(|| format!("{:#010x}", entry.getter));
+                let type_arg = format!("{:#010x}", entry.type_flags);
+                let validator_arg = sym_map
+                    .name_for(entry.validator)
+                    .unwrap_or_else(|| format!("{:#010x}", entry.validator));
+                let setter_arg = sym_map
+                    .name_for(entry.setter)
+                    .unwrap_or_else(|| format!("{:#010x}", entry.setter));
+                let init_arg = if entry.initializer == 0 {
+                    "0".to_string()
+                } else {
+                    sym_map
+                        .name_for(entry.initializer)
+                        .unwrap_or_else(|| format!("{:#010x}", entry.initializer))
+                };
+                writeln!(out, "\tSMV\t{name_ptr_arg}, {getter_arg}, {type_arg}, {validator_arg}, {setter_arg}, {init_arg}").unwrap();
+                off += 24;
+                continue;
+            }
+
             // Symtab entry: 16-byte VxWorks symbol record.
             if let Some(entry) = symtab_by_off.get(&off)
                 && off + 16 <= len
@@ -439,6 +490,15 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                 // no other label falls inside the string bytes.
                 if off + str_len <= len && !has_label_inside(off, str_len, ctx, &sym_map) {
                     writeln!(out, "\tdb\t\"_{name}\", 0").unwrap();
+                    off += str_len;
+                    continue;
+                }
+            }
+            // Plain identifier\0 string (no leading '_') referenced by SMV entries.
+            if let Some(name) = ctx.plain_name_strings.get(&va) {
+                let str_len = name.len() + 1; // name + NUL
+                if off + str_len <= len && !has_label_inside(off, str_len, ctx, &sym_map) {
+                    writeln!(out, "\tdb\t\"{name}\", 0").unwrap();
                     off += str_len;
                     continue;
                 }
@@ -508,11 +568,7 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                                 break;
                             }
                             let nva = ctx.fw.offset_to_va(next);
-                            if ctx.symbols.contains_key(&nva)
-                                || ctx.annotations.labels.contains_key(&nva)
-                                || sym_map.auto_labels.contains(&nva)
-                                || sym_map.name_strings.contains_key(&nva)
-                            {
+                            if sym_map.is_known_va(nva) {
                                 break;
                             }
                             if symtab_by_off.contains_key(&next) {
@@ -577,11 +633,7 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                         break;
                     }
                     let nva = ctx.fw.offset_to_va(next);
-                    if ctx.symbols.contains_key(&nva)
-                        || ctx.annotations.labels.contains_key(&nva)
-                        || sym_map.auto_labels.contains(&nva)
-                        || sym_map.name_strings.contains_key(&nva)
-                    {
+                    if sym_map.is_known_va(nva) {
                         break;
                     }
                     if symtab_by_off.contains_key(&next) {
@@ -653,12 +705,7 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                         break;
                     }
                     let next_va = ctx.fw.offset_to_va(next_off);
-                    if ctx.symbols.contains_key(&next_va)
-                        || ctx.annotations.labels.contains_key(&next_va)
-                        || sym_map.auto_labels.contains(&next_va)
-                        || sym_map.name_strings.contains_key(&next_va)
-                        || ctx.annotations.comment(next_va).is_some()
-                    {
+                    if sym_map.is_known_va(next_va) || ctx.annotations.comment(next_va).is_some() {
                         break;
                     }
                     if symtab_by_off.contains_key(&next_off) {
@@ -723,8 +770,7 @@ fn has_label_inside(off: usize, len: usize, ctx: &OutputContext, sym_map: &Symbo
         let inner_va = ctx.fw.offset_to_va(off) + k as u32;
         if ctx.symbols.contains_key(&inner_va)
             || ctx.annotations.labels.contains_key(&inner_va)
-            || sym_map.auto_labels.contains(&inner_va)
-            || sym_map.name_strings.contains_key(&inner_va)
+            || sym_map.is_known_va(inner_va)
         {
             return true;
         }
@@ -835,16 +881,31 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> BTreeSet<u32> {
         labels: &ctx.annotations.labels,
         auto_labels: &BTreeSet::new(),
         name_strings: ctx.name_strings,
+        plain_name_strings: ctx.plain_name_strings,
     };
-    let mut labels = collect_branch_targets(ctx, &bootstrap_map);
+    let branch_targets = collect_branch_targets(ctx, &bootstrap_map);
+    let mut labels = branch_targets.clone();
     collect_data_pointer_targets(ctx, &bootstrap_map, &mut labels);
 
-    // Remove labels at any interior byte (+1..+15) of VXSYM entries.
-    // False-positive auto-labels can land on any byte inside an entry, not just
-    // field boundaries; any interior label blocks the VXSYM macro emitter.
-    for &entry_off in ctx.symtab_entries.keys() {
-        for delta in 1usize..16 {
-            labels.remove(&ctx.fw.offset_to_va(entry_off + delta));
+    // Remove labels at any interior byte of VXSYM (16-byte) and SMV (24-byte)
+    // entries. False-positive auto-labels can land on any byte inside an
+    // entry, not just field boundaries; any interior label blocks the macro
+    // emitter.
+    //
+    // Also remove labels at the START of an entry that were not also direct
+    // branch/call targets. These arise when a data-pointer scan added the VA,
+    // but the data word that pointed here is consumed by the VXSYM/SMV macro
+    // emitter; the resulting `dd L_0x...` reference never appears in the output,
+    // leaving the auto-label orphaned.
+    let entries = (ctx.symtab_entries.keys().map(|&o| (o, 16)))
+        .chain(ctx.smv_entries.keys().map(|&o| (o, 24)));
+    for (entry_off, size) in entries {
+        let start_va = ctx.fw.offset_to_va(entry_off);
+        if !branch_targets.contains(&start_va) {
+            labels.remove(&start_va);
+        }
+        for delta in 1..size {
+            labels.remove(&(start_va + delta));
         }
     }
 
