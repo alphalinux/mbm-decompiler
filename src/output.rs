@@ -124,6 +124,21 @@ fn read_u32_le(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
 }
 
+/// Emit `name equ va` for each symbol under a `; heading` comment, names
+/// padded to one column. Emits nothing when `syms` is empty.
+fn emit_equ_block(out: &mut String, heading: &str, syms: Vec<(u32, &str)>) {
+    if syms.is_empty() {
+        return;
+    }
+    let names: Vec<String> = syms.iter().map(|&(_, n)| sanitize_sym(n)).collect();
+    let col = names.iter().map(String::len).max().unwrap_or(0) + 1;
+    writeln!(out, "; {heading}").unwrap();
+    for ((va, _), name) in syms.iter().zip(&names) {
+        writeln!(out, "{name:<col$}equ {va:#010x}").unwrap();
+    }
+    writeln!(out).unwrap();
+}
+
 fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     let mut out = String::with_capacity(64 * 1024 * 1024);
 
@@ -175,19 +190,27 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     writeln!(out).unwrap();
     // BSS symbols live in RAM (outside firmware image); define as absolute equates
     // so VXSYM entries and data dd references can use their names.
-    let mut bss_syms: Vec<&Symbol> = ctx
-        .symbols
-        .values()
+    let bss_syms = (ctx.symbols.values())
         .filter(|s| s.sym_type == SYM_TYPE_BSS)
+        .map(|s| (s.va, s.name.as_str()));
+    emit_equ_block(
+        &mut out,
+        "BSS symbols (RAM addresses, outside firmware image)",
+        bss_syms.collect(),
+    );
+
+    // Annotation labels outside the firmware VA range (e.g. BSS/RAM variables)
+    // are substituted into code but need an `equ` definition to be resolved.
+    let mut ext_labels: Vec<(u32, &str)> = (ctx.annotations.labels.iter())
+        .filter(|&(&va, _)| !ctx.fw.contains_va(va))
+        .map(|(&va, name)| (va, name.as_str()))
         .collect();
-    bss_syms.sort_by_key(|s| s.va);
-    if !bss_syms.is_empty() {
-        writeln!(out, "; BSS symbols (RAM addresses, outside firmware image)").unwrap();
-        for s in &bss_syms {
-            writeln!(out, "{}\tequ {:#010x}", sanitize_sym(&s.name), s.va).unwrap();
-        }
-        writeln!(out).unwrap();
-    }
+    ext_labels.sort_unstable();
+    emit_equ_block(
+        &mut out,
+        "Annotation labels outside firmware image (RAM addresses)",
+        ext_labels,
+    );
 
     writeln!(out, "section .text align=1").unwrap();
     writeln!(out).unwrap();
