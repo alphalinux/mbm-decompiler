@@ -11,6 +11,8 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use capstone::prelude::*;
 
 use crate::firmware::Firmware;
+use std::collections::BTreeMap;
+
 use crate::x86::{get_branch_target, is_block_terminator, is_call, is_conditional_branch};
 
 /// Run control-flow discovery. Returns the set of content offsets that
@@ -81,6 +83,130 @@ pub fn discover_code(
     }
 
     code_offsets
+}
+
+/// If `bytes` starts with a known alignment-NOP sequence, return its byte
+/// length; otherwise return 0. Only exact NOP encodings are accepted to
+/// prevent treating data bytes (C strings, jump tables, etc.) as padding.
+fn padding_nop_len(bytes: &[u8]) -> usize {
+    match bytes {
+        // 1-byte NOP
+        [0x90, ..] => 1,
+        // 2-byte LEA ESI,[ESI]: mod=00, no displacement
+        [0x8d, 0x36, ..] => 2,
+        // 3-byte LEA ESI,[ESI+0]: mod=01, disp8=0
+        [0x8d, 0x76, 0x00, ..] => 3,
+        // 4-byte Diab NOP: mod=01, disp8=0, redundant SIB (index=ESP/none)
+        [0x8d, 0x74, 0x26, 0x00, ..] => 4,
+        // 6-byte LEA ESI,[ESI+0]: mod=10, disp32=0 (no SIB)
+        [0x8d, 0xb6, 0x00, 0x00, 0x00, 0x00, ..] => 6,
+        // 7-byte Diab NOP: mod=10, disp32=0, redundant SIB (index=ESP/none)
+        [0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00, ..] => 7,
+        _ => 0,
+    }
+}
+
+/// Fill inter-function NOP/alignment gaps into `code_offsets`.
+///
+/// After each block-terminator (`ret`, `jmp`, …) that is followed by bytes
+/// not already in `code_offsets`, adds any gap consisting entirely of known
+/// NOP/alignment sequences up to the next offset in `boundary_offsets`.
+///
+/// This recovers alignment-NOP sequences (e.g. Diab's 4-byte and 7-byte LEA
+/// NOPs) that are unreachable by fall-through and therefore missed by BFS.
+/// Only whitelisted NOP encodings are accepted; arbitrary valid x86 (e.g.
+/// printable-ASCII data bytes that happen to decode as instructions) is
+/// rejected to prevent false positives.
+pub fn fill_padding_gaps(
+    cs: &Capstone,
+    fw: &Firmware,
+    code_offsets: &mut BTreeSet<usize>,
+    boundary_offsets: &BTreeSet<usize>,
+) {
+    // Build insn_map so we can determine instruction lengths and find
+    // block-terminators efficiently.
+    let insn_map: BTreeMap<usize, usize> = build_insn_map(cs, fw, code_offsets);
+
+    let mut extra: BTreeSet<usize> = BTreeSet::new();
+
+    for (&off, &len) in &insn_map {
+        // Only consider block terminators as gap starts.
+        let slice = &fw.content[off..];
+        let va = fw.offset_to_va(off);
+        let Ok(insns) = cs.disasm_count(slice, va as u64, 1) else {
+            continue;
+        };
+        let Some(insn) = insns.iter().next() else {
+            continue;
+        };
+        if !is_block_terminator(&insn) {
+            continue;
+        }
+
+        let gap_start = off + len;
+        if gap_start >= fw.content.len() {
+            continue;
+        }
+        // Gap must not already be covered.
+        if code_offsets.contains(&gap_start) || extra.contains(&gap_start) {
+            continue;
+        }
+
+        let Some(&gap_end) = boundary_offsets.range(gap_start..).next() else {
+            continue;
+        };
+        if gap_end == gap_start {
+            continue;
+        }
+
+        // Only accept gaps that consist entirely of known alignment-NOP patterns.
+        let mut cur = gap_start;
+        let mut gap_offs: Vec<usize> = Vec::new();
+        while cur < gap_end {
+            let glen = padding_nop_len(&fw.content[cur..gap_end]);
+            if glen == 0 {
+                break;
+            }
+            gap_offs.push(cur);
+            cur += glen;
+        }
+        if cur == gap_end {
+            extra.extend(gap_offs);
+        }
+    }
+
+    // Second pass: backward NOP scan from each boundary.
+    // Handles data→code transitions where NOPs follow a data region rather than
+    // a block terminator; these are invisible to the forward pass above.
+    // The NOP-only restriction still applies; non-NOP bytes terminate the scan.
+    for &gap_end in boundary_offsets.iter() {
+        if gap_end == 0 || gap_end > fw.content.len() {
+            continue;
+        }
+        let mut cur = gap_end;
+        let mut nop_offs: Vec<usize> = Vec::new();
+        loop {
+            let found = [7usize, 6, 4, 3, 2, 1].iter().copied().find(|&len| {
+                if cur < len {
+                    return false;
+                }
+                let start = cur - len;
+                !code_offsets.contains(&start)
+                    && !extra.contains(&start)
+                    && padding_nop_len(&fw.content[start..cur]) == len
+            });
+            match found {
+                Some(len) => {
+                    cur -= len;
+                    nop_offs.push(cur);
+                }
+                None => break,
+            }
+        }
+        extra.extend(nop_offs);
+    }
+
+    code_offsets.extend(extra);
 }
 
 /// For every content offset in `code_offsets`, disassemble and record the

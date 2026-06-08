@@ -60,7 +60,18 @@ fn main() -> Result<()> {
         .filter(|(_, s)| s.sym_type == vxworks::SYM_TYPE_TEXT)
         .filter(|(_, s)| !s.name.starts_with("_vt$"))
         .map(|(&va, _)| va);
-    let code_offsets = discover::discover_code(&cs, &fw, entry_points);
+    let mut code_offsets = discover::discover_code(&cs, &fw, entry_points);
+
+    // Extend code coverage into inter-function alignment-NOP gaps.
+    // Boundaries are named symbols plus already-discovered code offsets (branch
+    // targets etc.) so gaps ending at auto-labels are also filled.
+    let mut boundary_offsets: std::collections::BTreeSet<usize> = symbols
+        .keys()
+        .filter_map(|&va| fw.va_to_offset(va))
+        .collect();
+    boundary_offsets.extend(&code_offsets);
+    discover::fill_padding_gaps(&cs, &fw, &mut code_offsets, &boundary_offsets);
+
     println!("Code offsets discovered: {}", code_offsets.len());
 
     let data_bytes = fw.content.len()
