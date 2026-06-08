@@ -838,6 +838,16 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> BTreeSet<u32> {
     };
     let mut labels = collect_branch_targets(ctx, &bootstrap_map);
     collect_data_pointer_targets(ctx, &bootstrap_map, &mut labels);
+
+    // Remove labels at any interior byte (+1..+15) of VXSYM entries.
+    // False-positive auto-labels can land on any byte inside an entry, not just
+    // field boundaries; any interior label blocks the VXSYM macro emitter.
+    for &entry_off in ctx.symtab_entries.keys() {
+        for delta in 1usize..16 {
+            labels.remove(&ctx.fw.offset_to_va(entry_off + delta));
+        }
+    }
+
     labels
 }
 
