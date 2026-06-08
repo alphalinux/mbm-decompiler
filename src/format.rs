@@ -9,11 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use capstone::prelude::*;
-use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
 
 use crate::vxworks::Symbol;
 use crate::x86::{
     find_absolute_mem_ref, find_va_immediate, get_branch_target, is_call, is_conditional_branch,
+    mem_operand_hint,
 };
 
 pub struct SymbolMap<'a> {
@@ -98,21 +99,8 @@ fn format_with_nasm(bytes: &[u8], va: u64) -> String {
     let mut output = String::new();
     formatter.format(&insn, &mut output);
 
-    for i in 0..insn.op_count() {
-        if insn.op_kind(i) == OpKind::Memory {
-            let disp = insn.memory_displacement64();
-            let displ_size = insn.memory_displ_size();
-            let base = insn.memory_base();
-
-            if disp == 0 {
-                if displ_size == 1 && base != Register::EBP && base != Register::BP {
-                    output = output.replacen("[", "[byte 0+", 1);
-                } else if displ_size == 4 && base != Register::None {
-                    output = output.replacen("[", "[dword 0+", 1);
-                }
-            }
-            break;
-        }
+    if let Some(hint) = mem_operand_hint(&insn) {
+        output = output.replacen('[', &format!("[{hint}"), 1);
     }
 
     // NASM 3.x ignores the `near` keyword for conditional branches and `jmp`

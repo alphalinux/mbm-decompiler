@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use capstone::arch::x86::X86OperandType;
 use capstone::prelude::*;
-use iced_x86::{Decoder, DecoderOptions, Encoder};
+use iced_x86::{Decoder, DecoderOptions, Encoder, Instruction, OpKind, Register};
 
 /// Returns the byte count NASM would use to encode these bytes, which may be
 /// shorter than the original when NASM selects a more compact form.
@@ -265,14 +265,68 @@ pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
     encoder.encode(&insn, 0).unwrap_or(bytes.len())
 }
 
+/// The `mem_operand_hint` that keeps NASM from splitting `[reg*2+disp]`.
+const NOSPLIT: &str = "nosplit ";
+
+/// The keyword `format_with_nasm` puts at the start of the
+/// memory operand of `insn` so NASM keeps its encoding: `nosplit` for a
+/// no-base `[reg*2+disp]`, which NASM would rewrite as `[reg+reg*1+disp]`,
+/// and `byte 0+` or `dword 0+` for a zero displacement on a base register,
+/// which NASM would drop.
+pub fn mem_operand_hint(insn: &Instruction) -> Option<&'static str> {
+    if !(0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory) {
+        return None;
+    }
+    let base = insn.memory_base();
+    if base == Register::None
+        && insn.memory_index() != Register::None
+        && insn.memory_index_scale() == 2
+    {
+        return Some(NOSPLIT);
+    }
+    if insn.memory_displacement64() != 0 || base == Register::None {
+        return None;
+    }
+    match insn.memory_displ_size() {
+        1 if base != Register::EBP && base != Register::BP => Some("byte 0+"),
+        4 => Some("dword 0+"),
+        _ => None,
+    }
+}
+
 /// Returns true when the iced encoder, run at the given virtual `ip`,
 /// re-produces bytes bit-identical to `bytes`. If false, `emit_raw_with_syms`
 /// should be used instead of the NASM text form.
 ///
 /// Branch and call displacements match only when encoded at the original IP.
 pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32) -> bool {
-    // Apply the same prefix-stripping logic that nasm_encoded_len uses.
-    // If any of those cases fire, the re-encoded form will differ from `bytes`.
+    // Decode first: required so the no-base SIB check can run before
+    // nasm_encoded_len, which would otherwise reject it (iced predicts a
+    // shorter base+index encoding, but nosplit in the formatter output
+    // makes NASM preserve the original 7-byte no-base SIB form).
+    let mut dec = Decoder::with_ip(32, bytes, ip as u64, DecoderOptions::NONE);
+    let insn = dec.decode();
+    if insn.is_invalid() || insn.len() != bytes.len() {
+        return false;
+    }
+
+    // [reg*2 + any_disp32] without a base register: the no-base SIB
+    // encoding always uses a 32-bit displacement, regardless of value.
+    // NASM would normally split [reg*2+disp] to [reg+reg*1+disp]
+    // (possibly shorter), but `nosplit` in the formatter output preserves
+    // the original encoding.
+    let hint = mem_operand_hint(&insn);
+    if hint == Some(NOSPLIT) {
+        return true;
+    }
+
+    // A zero-displacement hint with a segment override becomes
+    // "[byte 0+cs:reg]", which NASM rejects.
+    if hint.is_some() && insn.segment_prefix() != Register::None {
+        return false;
+    }
+
+    // If the NASM-predicted length differs, the re-encoded form will differ.
     if nasm_encoded_len(bytes) != bytes.len() {
         return false;
     }
@@ -327,33 +381,6 @@ pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32) -> bool {
         && (bytes[1] >> 6) == 3
     {
         return false;
-    }
-
-    // Decode once; use iced memory properties to detect remaining divergences,
-    // then compare the re-encoded bytes.
-    let mut dec = Decoder::with_ip(32, bytes, ip as u64, DecoderOptions::NONE);
-    let insn = dec.decode();
-    if insn.is_invalid() || insn.len() != bytes.len() {
-        return false;
-    }
-
-    // [reg*2 + non-int8-disp32] without a base register: iced preserves the
-    // no-base SIB form, but NASM converts to [reg + reg*1 + disp32].
-    {
-        let has_mem = (0..insn.op_count()).any(|i| insn.op_kind(i) == iced_x86::OpKind::Memory);
-        if has_mem {
-            let mem_base = insn.memory_base();
-            let mem_index = insn.memory_index();
-            let mem_scale = insn.memory_index_scale();
-            let mem_disp = insn.memory_displacement32() as i32;
-            if mem_base == iced_x86::Register::None
-                && mem_index != iced_x86::Register::None
-                && mem_scale == 2
-                && !(-128..=127).contains(&mem_disp)
-            {
-                return false;
-            }
-        }
     }
 
     // iced may reorder the operand-size (66h) and repeat (f2/f3) prefixes.
