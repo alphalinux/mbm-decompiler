@@ -58,6 +58,7 @@ fn main() -> Result<()> {
     let entry_points = symbols
         .iter()
         .filter(|(_, s)| s.sym_type == vxworks::SYM_TYPE_TEXT)
+        .filter(|(_, s)| !s.name.starts_with("_vt$"))
         .map(|(&va, _)| va);
     let code_offsets = discover::discover_code(&cs, &fw, entry_points);
     println!("Code offsets discovered: {}", code_offsets.len());
