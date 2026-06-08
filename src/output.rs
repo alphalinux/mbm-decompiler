@@ -198,6 +198,7 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     let content = &ctx.fw.content;
     let len = content.len();
     let mut off = 0usize;
+    let mut last_was_code = false;
 
     while off < len {
         let va = ctx.fw.offset_to_va(off);
@@ -290,6 +291,7 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                             emit_raw_with_syms(slice, ctx.cs, &insn, &sym_map, &cmt, &mut out);
                         }
                         off += insn_len;
+                        last_was_code = true;
                         continue;
                     }
                 }
@@ -320,8 +322,14 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                 emit_byte(content[off + k], &mut out);
             }
             off += insn_len;
+            last_was_code = true;
             continue;
         } else {
+            if last_was_code && !ctx.symbols.contains_key(&va) {
+                writeln!(out, "; ── data ──").unwrap();
+            }
+            last_was_code = false;
+
             // Symtab entry: 16-byte VxWorks symbol record.
             if let Some(entry) = symtab_by_off.get(&off)
                 && off + 16 <= len
@@ -397,6 +405,7 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                     }
                 }
             }
+
             // Data: emit as .long if 4-byte aligned, 4 bytes available,
             // and no symbol/label boundary falls inside the 4-byte group.
             if off % 4 == 0 && off + 4 <= len && !has_label_inside(off, 4, ctx, &sym_map) {
