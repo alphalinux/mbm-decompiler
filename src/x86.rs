@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Capstone x86-32 setup and instruction classification helpers.
+//! iced-x86 instruction classification and decoding helpers.
 
-use anyhow::{Context, Result};
-use capstone::arch::x86::X86OperandType;
-use capstone::prelude::*;
-use iced_x86::{Decoder, DecoderOptions, Encoder, Instruction, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, Encoder, Instruction, Mnemonic, OpKind, Register};
+
+/// Decode one instruction from `bytes` at virtual address `va`.
+/// Returns an invalid instruction (insn.is_invalid() == true) on failure.
+pub fn decode_insn(bytes: &[u8], va: u32) -> Instruction {
+    Decoder::with_ip(32, bytes, va as u64, DecoderOptions::NONE).decode()
+}
 
 /// Returns the byte count NASM would use to encode these bytes, which may be
 /// shorter than the original when NASM selects a more compact form.
@@ -19,7 +22,7 @@ use iced_x86::{Decoder, DecoderOptions, Encoder, Instruction, OpKind, Register};
 ///    single-byte-count form instead.
 ///    e.g. `c1 e0 01` → `d1 e0`.
 ///
-/// 3. MOV AL/EAX, [disp32] and MOV [disp32], AL/EAX (and 16-bit variants):
+/// 3. MOV AL/EAX/AX, [disp32] and MOV [disp32], AL/EAX/AX (and 16-bit variants):
 ///    NASM uses the compact moffs form (A0–A3) even when the original uses the
 ///    general ModRM form (8A/8B/88/89 with ModRM=05). iced encoder preserves
 ///    the original 6-byte form but NASM assembles to 5 bytes.
@@ -162,10 +165,9 @@ pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
     // Use iced memory properties for reliable detection (raw byte scanning mis-fires
     // on opcodes like `a1` that encode the register in the opcode, not a ModRM).
     {
-        let mut dec = Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE);
-        let insn = dec.decode();
+        let insn = decode_insn(bytes, 0);
         if !insn.is_invalid() {
-            let has_mem = (0..insn.op_count()).any(|j| insn.op_kind(j) == iced_x86::OpKind::Memory);
+            let has_mem = (0..insn.op_count()).any(|j| insn.op_kind(j) == OpKind::Memory);
             if has_mem {
                 let mem_base = insn.memory_base();
                 let mem_index = insn.memory_index();
@@ -173,8 +175,8 @@ pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
                 let mem_disp = insn.memory_displacement32() as i32;
 
                 // Case 10: [reg*2+disp32] → [reg+reg*1+disp8] when disp fits int8 (-3 bytes).
-                if mem_base == iced_x86::Register::None
-                    && mem_index != iced_x86::Register::None
+                if mem_base == Register::None
+                    && mem_index != Register::None
                     && mem_scale == 2
                     && (-128..=127).contains(&mem_disp)
                 {
@@ -182,10 +184,7 @@ pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
                 }
 
                 // Case 10b: [reg*1+disp32] → [reg+disp] without SIB (-3 bytes disp8, -1 bytes disp32).
-                if mem_base == iced_x86::Register::None
-                    && mem_index != iced_x86::Register::None
-                    && mem_scale == 1
-                {
+                if mem_base == Register::None && mem_index != Register::None && mem_scale == 1 {
                     return if (-128..=127).contains(&mem_disp) {
                         bytes.len() - 3
                     } else {
@@ -195,9 +194,9 @@ pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
 
                 // Case 11: redundant SIB: index=ESP/no-index (SIB.index=4), base≠ESP, not [disp32].
                 // Verify the raw encoding actually has a SIB byte (rm==4 in ModRM).
-                if mem_base != iced_x86::Register::None
-                    && mem_base != iced_x86::Register::ESP
-                    && mem_index == iced_x86::Register::None
+                if mem_base != Register::None
+                    && mem_base != Register::ESP
+                    && mem_index == Register::None
                 {
                     const PREFIXES: &[u8] = &[
                         0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3,
@@ -243,11 +242,9 @@ pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
                 bytes.get(pfx).copied()
             };
             if !first_op.map_or(false, |b| SRC_ADDR_OPS.contains(&b)) {
-                let mut dec = Decoder::with_ip(32, &bytes[pfx..], 0, DecoderOptions::NONE);
-                let insn = dec.decode();
+                let insn = decode_insn(&bytes[pfx..], 0);
                 if !insn.is_invalid() {
-                    let has_mem =
-                        (0..insn.op_count()).any(|i| insn.op_kind(i) == iced_x86::OpKind::Memory);
+                    let has_mem = (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory);
                     if !has_mem {
                         return bytes.len() - pfx;
                     }
@@ -256,8 +253,7 @@ pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
         }
     }
 
-    let mut decoder = Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE);
-    let insn = decoder.decode();
+    let insn = decode_insn(bytes, 0);
     if insn.is_invalid() {
         return bytes.len();
     }
@@ -304,8 +300,7 @@ pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32) -> bool {
     // nasm_encoded_len, which would otherwise reject it (iced predicts a
     // shorter base+index encoding, but nosplit in the formatter output
     // makes NASM preserve the original 7-byte no-base SIB form).
-    let mut dec = Decoder::with_ip(32, bytes, ip as u64, DecoderOptions::NONE);
-    let insn = dec.decode();
+    let insn = decode_insn(bytes, ip);
     if insn.is_invalid() || insn.len() != bytes.len() {
         return false;
     }
@@ -394,116 +389,107 @@ pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32) -> bool {
     }
 }
 
-pub fn create_capstone() -> Result<Capstone> {
-    Capstone::new()
-        .x86()
-        .mode(arch::x86::ArchMode::Mode32)
-        .syntax(arch::x86::ArchSyntax::Intel)
-        .detail(true)
-        .build()
-        .context("Failed to create Capstone for x86-32")
-}
-
-/// Returns true if this instruction terminates a basic block without a
+/// Returns true if this instruction terminates a basic block without
 /// fall-through (unconditional jmp, ret, hlt, ud2).
-pub fn is_block_terminator(insn: &capstone::Insn) -> bool {
+pub fn is_block_terminator(insn: &Instruction) -> bool {
     matches!(
-        insn.mnemonic().unwrap_or(""),
-        "ret" | "retf" | "retn" | "hlt" | "ud2" | "jmp"
+        insn.mnemonic(),
+        Mnemonic::Ret | Mnemonic::Retf | Mnemonic::Hlt | Mnemonic::Ud2 | Mnemonic::Jmp
     )
 }
 
 /// Returns true if this instruction is a conditional branch.
-pub fn is_conditional_branch(insn: &capstone::Insn) -> bool {
+pub fn is_conditional_branch(insn: &Instruction) -> bool {
     matches!(
-        insn.mnemonic().unwrap_or(""),
-        "jo" | "jno" | "jb" | "jnb" | "jc" | "jnc" | "jae" | "jbe"
-            | "je" | "jz" | "jne" | "jnz" | "jl" | "jle" | "jg" | "jge"
-            | "jnl" | "jnle" | "jng" | "jnge" | "js" | "jns" | "jp"
-            | "jnp" | "jpe" | "jpo" | "jcxz" | "jecxz" | "loop"
-            | "loope" | "loopne"
-            // Capstone emits "ja" for the above/not-below-or-equal condition (0x77/0F87).
-            // Also include "jna" and "jnbe" in case Capstone uses those spellings.
-            | "ja" | "jna" | "jnbe" | "jnae"
+        insn.mnemonic(),
+        Mnemonic::Ja
+            | Mnemonic::Jae
+            | Mnemonic::Jb
+            | Mnemonic::Jbe
+            | Mnemonic::Je
+            | Mnemonic::Jg
+            | Mnemonic::Jge
+            | Mnemonic::Jl
+            | Mnemonic::Jle
+            | Mnemonic::Jne
+            | Mnemonic::Jno
+            | Mnemonic::Jnp
+            | Mnemonic::Jns
+            | Mnemonic::Jo
+            | Mnemonic::Jp
+            | Mnemonic::Js
+            | Mnemonic::Jcxz
+            | Mnemonic::Jecxz
+            | Mnemonic::Loop
+            | Mnemonic::Loope
+            | Mnemonic::Loopne
     )
 }
 
 /// Returns true if this instruction is any form of call.
-pub fn is_call(insn: &capstone::Insn) -> bool {
-    insn.mnemonic().unwrap_or("") == "call"
+pub fn is_call(insn: &Instruction) -> bool {
+    insn.mnemonic() == Mnemonic::Call
 }
 
 /// Extract the resolved absolute target of a direct call/jmp/conditional-branch.
 /// Returns None for indirect branches (through register or memory).
-pub fn get_branch_target(cs: &Capstone, insn: &capstone::Insn) -> Option<u32> {
-    let detail = cs.insn_detail(insn).ok()?;
-    let arch = detail.arch_detail();
-    let x86 = arch.x86()?;
-
-    for op in x86.operands() {
-        if let X86OperandType::Imm(target) = op.op_type {
-            return u32::try_from(target as u64).ok();
-        }
+pub fn get_branch_target(insn: &Instruction) -> Option<u32> {
+    match insn.op0_kind() {
+        OpKind::NearBranch16 => Some(insn.near_branch16() as u32),
+        OpKind::NearBranch32 => Some(insn.near_branch32()),
+        _ => None,
     }
-    None
 }
 
-/// Returns (imm32_value, operand_index) if the instruction has an IMM operand
-/// whose value looks like a code/data VA in the firmware range.
-pub fn find_va_immediate(
-    cs: &Capstone,
-    insn: &capstone::Insn,
-    is_firmware_va: impl Fn(u32) -> bool,
-) -> Option<u32> {
-    let detail = cs.insn_detail(insn).ok()?;
-    let arch = detail.arch_detail();
-    let x86 = arch.x86()?;
-    let mnemonic = insn.mnemonic().unwrap_or("");
-
-    // Skip branch-like instructions; their target is handled separately.
-    if matches!(mnemonic, "call" | "jmp")
+/// Returns the value of any IMM operand whose value is in the firmware range.
+/// Branch instructions are excluded (their target is handled by get_branch_target).
+pub fn find_va_immediate(insn: &Instruction, is_firmware_va: impl Fn(u32) -> bool) -> Option<u32> {
+    if insn.mnemonic() == Mnemonic::Call
+        || insn.mnemonic() == Mnemonic::Jmp
         || is_conditional_branch(insn)
-        || matches!(mnemonic, "jcxz" | "jecxz" | "loop" | "loope" | "loopne")
     {
         return None;
     }
-
-    for op in x86.operands() {
-        if let X86OperandType::Imm(val) = op.op_type {
-            let u = val as u64;
-            if u <= u32::MAX as u64 {
-                let v = u as u32;
-                if is_firmware_va(v) {
-                    return Some(v);
+    for i in 0..insn.op_count() {
+        match insn.op_kind(i) {
+            OpKind::Immediate8
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate64
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate32to64 => {
+                let v = insn.immediate(i);
+                if v <= u32::MAX as u64 {
+                    let va = v as u32;
+                    if is_firmware_va(va) {
+                        return Some(va);
+                    }
                 }
             }
+            _ => {}
         }
     }
     None
 }
 
-/// Returns the displacement of any memory operand whose disp is a firmware VA.
+/// Returns the displacement of any memory operand whose value is a firmware VA.
 ///
 /// Handles both pure disp32 (`[abs32]`) and base/index+disp forms
-/// (`[reg+disp]`, `[reg*scale+disp]`). In the latter case the disp is the
-/// array/table base address; the register is a runtime index. A displacement
-/// this large (> 1 MB) cannot plausibly be a struct field offset.
+/// (`[reg+disp]`, `[reg*scale+disp]`). A displacement this large (> 1 MB)
+/// cannot plausibly be a struct field offset.
 pub fn find_absolute_mem_ref(
-    cs: &Capstone,
-    insn: &capstone::Insn,
+    insn: &Instruction,
     is_firmware_va: impl Fn(u32) -> bool,
 ) -> Option<u32> {
-    let detail = cs.insn_detail(insn).ok()?;
-    let arch = detail.arch_detail();
-    let x86 = arch.x86()?;
-
-    for op in x86.operands() {
-        if let X86OperandType::Mem(mem) = op.op_type {
-            let d = mem.disp();
-            if d > 0 {
-                let v = d as u64;
-                if v <= u32::MAX as u64 && is_firmware_va(v as u32) {
-                    return Some(v as u32);
+    for i in 0..insn.op_count() {
+        if insn.op_kind(i) == OpKind::Memory {
+            let d = insn.memory_displacement64();
+            if d > 0 && d <= u32::MAX as u64 {
+                let va = d as u32;
+                if is_firmware_va(va) {
+                    return Some(va);
                 }
             }
         }

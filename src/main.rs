@@ -51,9 +51,6 @@ fn main() -> Result<()> {
 
     let annotations = annotations::Annotations::load_from_dir(&args.annotations)?;
 
-    // ── Initialize Capstone ───────────────────────────────────────────────
-    let cs = x86::create_capstone()?;
-
     // Only use TEXT/code symbols as entry points; data symbols would cause
     // BFS to disassemble data regions, corrupting instruction boundaries.
     let entry_points = symbols
@@ -61,7 +58,7 @@ fn main() -> Result<()> {
         .filter(|(_, s)| s.sym_type == vxworks::SYM_TYPE_TEXT)
         .filter(|(_, s)| !s.name.starts_with("_vt$"))
         .map(|(&va, _)| va);
-    let mut code_offsets = discover::discover_code(&cs, &fw, entry_points);
+    let mut code_offsets = discover::discover_code(&fw, entry_points);
 
     // Extend code coverage into inter-function alignment-NOP gaps.
     // Boundaries are: named symbols, already-discovered code offsets, and
@@ -86,7 +83,6 @@ fn main() -> Result<()> {
         plain_name_strings: &plain_name_strings,
         code_offsets: &code_offsets,
         annotations: &annotations,
-        cs: &cs,
         auto_labels: &empty_labels,
     };
     let auto_labels = compute_auto_labels(&bootstrap_ctx);
@@ -96,12 +92,12 @@ fn main() -> Result<()> {
         }
     }
 
-    discover::fill_padding_gaps(&cs, &fw, &mut code_offsets, &boundary_offsets);
+    discover::fill_padding_gaps(&fw, &mut code_offsets, &boundary_offsets);
 
     println!("Code offsets discovered: {}", code_offsets.len());
 
     let data_bytes = fw.content.len()
-        - discover::build_insn_map(&cs, &fw, &code_offsets)
+        - discover::build_insn_map(&fw, &code_offsets)
             .values()
             .sum::<usize>();
     println!(
@@ -120,7 +116,6 @@ fn main() -> Result<()> {
         plain_name_strings: &plain_name_strings,
         code_offsets: &code_offsets,
         annotations: &annotations,
-        cs: &cs,
         auto_labels: &auto_labels,
     };
 

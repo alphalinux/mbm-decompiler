@@ -6,7 +6,6 @@ use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use capstone::prelude::*;
 
 use crate::annotations::Annotations;
 use crate::discover::{build_insn_map, padding_nop_len};
@@ -16,8 +15,8 @@ use crate::format::{
 };
 use crate::vxworks::{SYM_TYPE_BSS, SmvEntry, Symbol, SymtabEntry};
 use crate::x86::{
-    find_absolute_mem_ref, find_va_immediate, get_branch_target, is_call, is_conditional_branch,
-    nasm_re_encodes_identically,
+    decode_insn, find_absolute_mem_ref, find_va_immediate, get_branch_target, is_call,
+    is_conditional_branch, nasm_re_encodes_identically,
 };
 
 pub struct OutputContext<'a> {
@@ -29,7 +28,6 @@ pub struct OutputContext<'a> {
     pub plain_name_strings: &'a BTreeMap<u32, String>,
     pub code_offsets: &'a BTreeSet<usize>,
     pub annotations: &'a Annotations,
-    pub cs: &'a Capstone,
     pub auto_labels: &'a BTreeSet<u32>,
 }
 
@@ -60,14 +58,13 @@ pub fn generate_output(ctx: &OutputContext, out_dir: &Path) -> Result<()> {
 /// re-encode to the original firmware bytes.
 fn emit_raw_with_syms(
     slice: &[u8],
-    cs: &Capstone,
-    insn: &capstone::Insn,
+    insn: &iced_x86::Instruction,
     sym: &SymbolMap,
     comment: &str,
     out: &mut String,
 ) {
-    let mem_va = find_absolute_mem_ref(cs, insn, |v| sym.is_known_va(v));
-    let imm_va = find_va_immediate(cs, insn, |v| sym.is_known_va(v));
+    let mem_va = find_absolute_mem_ref(insn, |v| sym.is_known_va(v));
+    let imm_va = find_va_immediate(insn, |v| sym.is_known_va(v));
     let addr_va = mem_va.or(imm_va);
 
     let va_pos: Option<usize> = addr_va.and_then(|va| {
@@ -248,7 +245,7 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     writeln!(out).unwrap();
 
     // Build the instruction-length map for code offsets.
-    let insn_map = build_insn_map(ctx.cs, ctx.fw, ctx.code_offsets);
+    let insn_map = build_insn_map(ctx.fw, ctx.code_offsets);
 
     let content = &ctx.fw.content;
     let len = content.len();
@@ -331,58 +328,50 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
             // bytes; that would make the label unreachable.
             if !has_label_inside(off, insn_len, ctx, &sym_map) {
                 let slice = &content[off..off + insn_len];
-                if let Ok(insns) = ctx.cs.disasm_count(slice, va as u64, 1) {
-                    if let Some(insn) = insns.iter().next() {
-                        // Alignment NOPs: emit via macro for clarity.
-                        let nop_macro = match slice {
-                            [0x8d, 0x36] => Some("NOP2".to_string()),
-                            [0x8d, 0x76, 0x00] => Some("NOP3".to_string()),
-                            [0x8d, 0x74, 0x26, 0x00] => Some("NOP4".to_string()),
-                            [0x8d, 0xb6, 0x00, 0x00, 0x00, 0x00] => Some("NOP6".to_string()),
-                            [0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00] => Some("NOP7".to_string()),
-                            _ => None,
-                        };
-                        if let Some(m) = nop_macro {
-                            writeln!(out, "\t{m}").unwrap();
-                            off += insn_len;
-                            last_was_code = true;
-                            continue;
-                        }
-                        // NOP_JMP: `jmp short +N` where all N bytes after the jump
-                        // are 0x90 NOPs already in code_offsets (gap-filled).
-                        if let [0xeb, n] = slice {
-                            let n = *n as usize;
-                            let total = 2 + n;
-                            if n > 0
-                                && off + total <= content.len()
-                                && !has_label_inside(off, total, ctx, &sym_map)
-                                && content[off + 2..off + total].iter().all(|&b| b == 0x90)
-                                && (off + 2..off + total).all(|o| insn_map.contains_key(&o))
-                            {
-                                writeln!(out, "\tNOP_JMP {n}").unwrap();
-                                off += total;
-                                last_was_code = true;
-                                continue;
-                            }
-                        }
-                        let formatted = format_instruction(ctx.cs, &insn, &sym_map, slice);
-                        let raw_hex: String = slice
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        if nasm_re_encodes_identically(slice, insn.address() as u32) {
-                            writeln!(out, "{formatted:<60} ; {raw_hex}").unwrap();
-                        } else {
-                            // NASM would re-encode differently (shorter, prefix-swap,
-                            // opcode alias, etc.). Emit original bytes verbatim.
-                            let cmt = format!("{}  [{}]", formatted.trim(), raw_hex);
-                            emit_raw_with_syms(slice, ctx.cs, &insn, &sym_map, &cmt, &mut out);
-                        }
+                let insn = decode_insn(slice, va);
+                if !insn.is_invalid() {
+                    // LEA ESI alignment NOPs: emit via NOPn macro. padding_nop_len also
+                    // matches 0x90 and jmp-over-NOP runs, which stay as they are.
+                    if slice[0] == 0x8d && padding_nop_len(slice) == insn_len {
+                        writeln!(out, "\tNOP{insn_len}").unwrap();
                         off += insn_len;
                         last_was_code = true;
                         continue;
                     }
+                    // NOP_JMP: `jmp short +N` where all N bytes after the jump
+                    // are 0x90 NOPs already in code_offsets (gap-filled).
+                    if let [0xeb, n] = slice {
+                        let n = *n as usize;
+                        let total = 2 + n;
+                        if n > 0
+                            && off + total <= content.len()
+                            && !has_label_inside(off, total, ctx, &sym_map)
+                            && content[off + 2..off + total].iter().all(|&b| b == 0x90)
+                            && (off + 2..off + total).all(|o| insn_map.contains_key(&o))
+                        {
+                            writeln!(out, "\tNOP_JMP {n}").unwrap();
+                            off += total;
+                            last_was_code = true;
+                            continue;
+                        }
+                    }
+                    let formatted = format_instruction(&insn, &sym_map, slice);
+                    let raw_hex: String = slice
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if nasm_re_encodes_identically(slice, va) {
+                        writeln!(out, "{formatted:<60} ; {raw_hex}").unwrap();
+                    } else {
+                        // NASM would re-encode differently (shorter, prefix-swap,
+                        // opcode alias, etc.). Emit original bytes verbatim.
+                        let cmt = format!("{}  [{}]", formatted.trim(), raw_hex);
+                        emit_raw_with_syms(slice, &insn, &sym_map, &cmt, &mut out);
+                    }
+                    off += insn_len;
+                    last_was_code = true;
+                    continue;
                 }
             }
             // Label inside instruction: emit ALL insn_len bytes as db, injecting
@@ -585,22 +574,12 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                         continue;
                     }
                 }
-                let sl = &content[off..len.min(off + 7)];
-                let nop: Option<(String, usize)> = match sl {
-                    [0x8d, 0x36, ..] if off + 2 <= len => Some(("NOP2".into(), 2)),
-                    [0x8d, 0x76, 0x00, ..] if off + 3 <= len => Some(("NOP3".into(), 3)),
-                    [0x8d, 0x74, 0x26, 0x00, ..] if off + 4 <= len => Some(("NOP4".into(), 4)),
-                    [0x8d, 0xb6, 0x00, 0x00, 0x00, 0x00, ..] if off + 6 <= len => {
-                        Some(("NOP6".into(), 6))
-                    }
-                    [0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00, ..] if off + 7 <= len => {
-                        Some(("NOP7".into(), 7))
-                    }
-                    _ => None,
-                };
-                if let Some((m, n)) = nop {
-                    if !has_label_inside(off, n, ctx, &sym_map) {
-                        writeln!(out, "\t{m}").unwrap();
+                // LEA ESI alignment NOPs: emit via NOPn macro. padding_nop_len also
+                // matches 0x90 and jmp-over-NOP runs, which stay as they are.
+                if content[off] == 0x8d {
+                    let n = padding_nop_len(&content[off..]);
+                    if n > 0 && !has_label_inside(off, n, ctx, &sym_map) {
+                        writeln!(out, "\tNOP{n}").unwrap();
                         off += n;
                         continue;
                     }
@@ -791,43 +770,35 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> BTreeSet<
             continue;
         }
         let va = ctx.fw.offset_to_va(off);
-        let slice = &ctx.fw.content[off..];
-        let Ok(insns) = ctx.cs.disasm_count(slice, va as u64, 1) else {
+        let insn = decode_insn(&ctx.fw.content[off..], va);
+        if insn.is_invalid() {
             continue;
-        };
-        let Some(insn) = insns.iter().next() else {
-            continue;
-        };
+        }
 
-        let mnemonic = insn.mnemonic().unwrap_or("");
-        if mnemonic == "jmp" || is_conditional_branch(&insn) || is_call(&insn) {
-            if let Some(target) = get_branch_target(ctx.cs, &insn) {
-                // Direct branch: label the target.
+        if insn.mnemonic() == iced_x86::Mnemonic::Jmp
+            || is_conditional_branch(&insn)
+            || is_call(&insn)
+        {
+            if let Some(target) = get_branch_target(&insn) {
                 if ctx.fw.contains_va(target) && !sym_map.is_known_va(target) {
                     targets.insert(target);
                 }
             } else {
                 // Indirect branch (e.g. `jmp [eax*4 + table]`): label the base.
-                if let Some(target) =
-                    crate::x86::find_absolute_mem_ref(ctx.cs, &insn, |v| ctx.fw.contains_va(v))
+                if let Some(target) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v))
+                    && !sym_map.is_known_va(target)
                 {
-                    if !sym_map.is_known_va(target) {
-                        targets.insert(target);
-                    }
+                    targets.insert(target);
                 }
             }
         } else {
             // Non-branch: label any firmware VA used as an immediate or memory ref.
-            if let Some(target) =
-                crate::x86::find_va_immediate(ctx.cs, &insn, |v| ctx.fw.contains_va(v))
-            {
+            if let Some(target) = find_va_immediate(&insn, |v| ctx.fw.contains_va(v)) {
                 if !sym_map.is_known_va(target) {
                     targets.insert(target);
                 }
             }
-            if let Some(target) =
-                crate::x86::find_absolute_mem_ref(ctx.cs, &insn, |v| ctx.fw.contains_va(v))
-            {
+            if let Some(target) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v)) {
                 if !sym_map.is_known_va(target) {
                     targets.insert(target);
                 }
@@ -923,7 +894,7 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> BTreeSet<u32> {
     // (e.g. symbol-table entries typed as TEXT) and produces overlapping fake
     // instruction boundaries; removing the branch target would leave `je short
     // 0x0011ebc1` (bare hex) in the output, which NASM/ld cannot relocate.
-    let insn_map = build_insn_map(ctx.cs, ctx.fw, ctx.code_offsets);
+    let insn_map = build_insn_map(ctx.fw, ctx.code_offsets);
     for (&off, &len) in &insn_map {
         for delta in 1..len {
             let va = ctx.fw.offset_to_va(off + delta);
@@ -946,20 +917,14 @@ fn collect_callers(ctx: &OutputContext) -> HashMap<u32, Vec<u32>> {
             continue;
         }
         let va = ctx.fw.offset_to_va(off);
-        let slice = &ctx.fw.content[off..];
-        let Ok(insns) = ctx.cs.disasm_count(slice, va as u64, 1) else {
-            continue;
-        };
-        let Some(insn) = insns.iter().next() else {
-            continue;
-        };
-        if !is_call(&insn) {
+        let insn = decode_insn(&ctx.fw.content[off..], va);
+        if insn.is_invalid() || !is_call(&insn) {
             continue;
         }
-        if let Some(target) = get_branch_target(ctx.cs, &insn) {
-            if ctx.fw.contains_va(target) {
-                callers.entry(target).or_default().push(va);
-            }
+        if let Some(target) = get_branch_target(&insn)
+            && ctx.fw.contains_va(target)
+        {
+            callers.entry(target).or_default().push(va);
         }
     }
     // code_offsets is ordered, so each caller list is already ascending.

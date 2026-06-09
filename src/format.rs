@@ -9,8 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use capstone::prelude::*;
-use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
+use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, Mnemonic, NasmFormatter, OpKind};
 
 use crate::vxworks::Symbol;
 use crate::x86::{
@@ -134,23 +133,18 @@ fn format_with_nasm(bytes: &[u8], va: u64) -> String {
 /// Branch/call targets and firmware VA references are replaced with label names
 /// where known. Branch size hints (`short`/`near`) come from NasmFormatter
 /// and are preserved in the output so NASM assembles the original encoding.
-pub fn format_instruction(
-    cs: &Capstone,
-    insn: &capstone::Insn,
-    sym: &SymbolMap,
-    bytes: &[u8],
-) -> String {
-    let nasm_text = format_with_nasm(bytes, insn.address());
+pub fn format_instruction(insn: &Instruction, sym: &SymbolMap, bytes: &[u8]) -> String {
+    let nasm_text = format_with_nasm(bytes, insn.ip());
 
-    let is_jmp = insn.mnemonic().unwrap_or("") == "jmp";
+    let is_jmp = insn.mnemonic() == Mnemonic::Jmp;
     let is_cond = is_conditional_branch(insn);
     let is_call_insn = is_call(insn);
 
     // Direct branch/call: replace the hex target with a label name.
     // The iced-x86 output already contains 'short'/'near' hints where needed;
     // we just substitute the hex address in that string.
-    if (is_jmp || is_cond || is_call_insn) && !insn.op_str().unwrap_or("").starts_with("dword") {
-        if let Some(target) = get_branch_target(cs, insn) {
+    if (is_jmp || is_cond || is_call_insn) && insn.op0_kind() != OpKind::Memory {
+        if let Some(target) = get_branch_target(insn) {
             if let Some(name) = sym.name_for(target) {
                 let replaced = replace_hex_imm(&nasm_text, target, &name);
                 return format!("\t{}", replaced.trim_start());
@@ -162,17 +156,15 @@ pub fn format_instruction(
     // Non-branch: substitute firmware VA immediates and memory references.
     let mut text = nasm_text;
 
-    if let Some(va) = find_va_immediate(cs, insn, |v| sym.is_known_va(v)) {
-        if let Some(name) = sym.name_for(va) {
-            // In NASM, a bare symbol name in an immediate context is its address.
-            // No OFFSET keyword needed (unlike GAS .intel_syntax).
-            text = replace_hex_imm(&text, va, &name);
-        }
+    if let Some(va) = find_va_immediate(insn, |v| sym.is_known_va(v))
+        && let Some(name) = sym.name_for(va)
+    {
+        text = replace_hex_imm(&text, va, &name);
     }
-    if let Some(va) = find_absolute_mem_ref(cs, insn, |v| sym.is_known_va(v)) {
-        if let Some(name) = sym.name_for(va) {
-            text = replace_hex_va(&text, va, &name);
-        }
+    if let Some(va) = find_absolute_mem_ref(insn, |v| sym.is_known_va(v))
+        && let Some(name) = sym.name_for(va)
+    {
+        text = replace_hex_va(&text, va, &name);
     }
 
     format!("\t{}", text.trim_start())

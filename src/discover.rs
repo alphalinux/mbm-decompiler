@@ -6,22 +6,16 @@
 //! queue, so internal (non-exported) functions reachable from exported ones are
 //! also discovered.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
-
-use capstone::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use crate::firmware::Firmware;
-use std::collections::BTreeMap;
-
-use crate::x86::{get_branch_target, is_block_terminator, is_call, is_conditional_branch};
+use crate::x86::{
+    decode_insn, get_branch_target, is_block_terminator, is_call, is_conditional_branch,
+};
 
 /// Run control-flow discovery. Returns the set of content offsets that
 /// contain (the first byte of) a discovered instruction.
-pub fn discover_code(
-    cs: &Capstone,
-    fw: &Firmware,
-    entry_vas: impl IntoIterator<Item = u32>,
-) -> BTreeSet<usize> {
+pub fn discover_code(fw: &Firmware, entry_vas: impl IntoIterator<Item = u32>) -> BTreeSet<usize> {
     let mut code_offsets: BTreeSet<usize> = BTreeSet::new();
     let mut visited: HashSet<u32> = HashSet::new();
     let mut queue: VecDeque<u32> = entry_vas.into_iter().collect();
@@ -42,31 +36,20 @@ pub fn discover_code(
                 break;
             }
 
-            let slice = &fw.content[off..];
-            let insns = match cs.disasm_count(slice, fw.offset_to_va(off) as u64, 1) {
-                Ok(i) => i,
-                Err(_) => break,
-            };
-
-            let insn = match insns.iter().next() {
-                Some(i) => i,
-                None => break,
-            };
-
-            let insn_len = insn.bytes().len();
-            if insn_len == 0 {
+            let insn = decode_insn(&fw.content[off..], fw.offset_to_va(off));
+            if insn.is_invalid() || insn.len() == 0 {
                 break;
             }
 
+            let insn_len = insn.len();
             code_offsets.insert(off);
 
             // Enqueue branch targets.
-            let is_cond = is_conditional_branch(&insn);
-            let is_uncond_jmp = insn.mnemonic().unwrap_or("") == "jmp";
-            let is_direct_call = is_call(&insn);
-
-            if is_cond || is_uncond_jmp || is_direct_call {
-                if let Some(target) = get_branch_target(cs, &insn) {
+            if is_conditional_branch(&insn)
+                || insn.mnemonic() == iced_x86::Mnemonic::Jmp
+                || is_call(&insn)
+            {
+                if let Some(target) = get_branch_target(&insn) {
                     if fw.contains_va(target) && !visited.contains(&target) {
                         queue.push_back(target);
                     }
@@ -145,28 +128,17 @@ fn push_padding_nop(offs: &mut Vec<usize>, off: usize, nlen: usize, content: &[u
 /// printable-ASCII data bytes that happen to decode as instructions) is
 /// rejected to prevent false positives.
 pub fn fill_padding_gaps(
-    cs: &Capstone,
     fw: &Firmware,
     code_offsets: &mut BTreeSet<usize>,
     boundary_offsets: &BTreeSet<usize>,
 ) {
-    // Build insn_map so we can determine instruction lengths and find
-    // block-terminators efficiently.
-    let insn_map: BTreeMap<usize, usize> = build_insn_map(cs, fw, code_offsets);
+    let insn_map = build_insn_map(fw, code_offsets);
 
     let mut extra: BTreeSet<usize> = BTreeSet::new();
 
     for (&off, &len) in &insn_map {
-        // Only consider block terminators as gap starts.
-        let slice = &fw.content[off..];
-        let va = fw.offset_to_va(off);
-        let Ok(insns) = cs.disasm_count(slice, va as u64, 1) else {
-            continue;
-        };
-        let Some(insn) = insns.iter().next() else {
-            continue;
-        };
-        if !is_block_terminator(&insn) {
+        let insn = decode_insn(&fw.content[off..], fw.offset_to_va(off));
+        if insn.is_invalid() || !is_block_terminator(&insn) {
             continue;
         }
 
@@ -174,7 +146,6 @@ pub fn fill_padding_gaps(
         if gap_start >= fw.content.len() {
             continue;
         }
-        // Gap must not already be covered.
         if code_offsets.contains(&gap_start) || extra.contains(&gap_start) {
             continue;
         }
@@ -234,26 +205,18 @@ pub fn fill_padding_gaps(
 }
 
 /// For every content offset in `code_offsets`, disassemble and record the
-/// instruction length. Returns a BTreeMap from offset to (insn_len, mnemonic).
+/// instruction length. Returns a BTreeMap from offset to instruction length.
 /// Used later to determine if a non-code offset is data.
-pub fn build_insn_map(
-    cs: &Capstone,
-    fw: &Firmware,
-    code_offsets: &BTreeSet<usize>,
-) -> std::collections::BTreeMap<usize, usize> {
-    let mut map = std::collections::BTreeMap::new();
-
+pub fn build_insn_map(fw: &Firmware, code_offsets: &BTreeSet<usize>) -> BTreeMap<usize, usize> {
+    let mut map = BTreeMap::new();
     for &off in code_offsets {
         if off >= fw.content.len() {
             continue;
         }
-        let slice = &fw.content[off..];
-        if let Ok(insns) = cs.disasm_count(slice, fw.offset_to_va(off) as u64, 1) {
-            if let Some(insn) = insns.iter().next() {
-                map.insert(off, insn.bytes().len());
-            }
+        let insn = decode_insn(&fw.content[off..], fw.offset_to_va(off));
+        if !insn.is_invalid() && insn.len() > 0 {
+            map.insert(off, insn.len());
         }
     }
-
     map
 }
