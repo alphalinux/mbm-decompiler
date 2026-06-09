@@ -22,6 +22,7 @@ use output::{
     OutputContext, build_asm_string, collect_referenced_auto_labels, compute_auto_labels,
     generate_output,
 };
+use x86::decode_insn_bits;
 
 #[derive(Parser)]
 #[command(name = "mbm-decompiler")]
@@ -304,8 +305,24 @@ fn main() -> Result<()> {
     println!("Code offsets discovered: {}", code_offsets.len());
 
     let data_bytes = fw.content.len()
-        - discover::build_insn_map(&fw, &code_offsets, &bit16_code_offsets)
-            .values()
+        - code_offsets
+            .iter()
+            .filter_map(|&off| {
+                if off >= fw.content.len() {
+                    return None;
+                }
+                let bits = if bit16_code_offsets.contains(&off) {
+                    16
+                } else {
+                    32
+                };
+                let insn = decode_insn_bits(&fw.content[off..], fw.offset_to_va(off), bits);
+                if insn.is_invalid() || insn.len() == 0 {
+                    None
+                } else {
+                    Some(insn.len())
+                }
+            })
             .sum::<usize>();
     println!(
         "Data / uncovered bytes: {}  ({:.1}%)",

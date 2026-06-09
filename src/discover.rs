@@ -139,23 +139,38 @@ pub fn fill_padding_gaps(
     boundary_offsets: &BTreeSet<usize>,
     bit16_offsets: &BTreeSet<usize>,
 ) {
-    let insn_map = build_insn_map(fw, code_offsets, bit16_offsets);
+    let len = fw.content.len();
 
-    let mut extra: BTreeSet<usize> = BTreeSet::new();
+    // Flat coverage bitmap: O(1) contains check, avoids repeated BTree lookups.
+    let mut coverage = vec![false; len];
+    for &off in code_offsets.iter() {
+        if off < len {
+            coverage[off] = true;
+        }
+    }
 
+    let mut extra: HashSet<usize> = HashSet::new();
+
+    // Forward pass: scan every code instruction; after block terminators, look
+    // for a NOP-only gap up to the next boundary.
+    // Decode once here rather than calling build_insn_map (avoids a BTreeMap
+    // allocation and a second full decode pass over ~417K instructions).
     // The padding patterns are 32-bit encodings, and the gap would join
     // code_offsets as 32-bit code, so skip the terminators of 16-bit blocks.
-    for (&off, &len) in insn_map.iter().filter(|(o, _)| !bit16_offsets.contains(o)) {
+    for &off in code_offsets.iter().filter(|o| !bit16_offsets.contains(o)) {
+        if off >= len {
+            continue;
+        }
         let insn = decode_insn_bits(&fw.content[off..], fw.offset_to_va(off), 32);
-        if insn.is_invalid() || !is_block_terminator(&insn) {
+        if insn.is_invalid() || insn.len() == 0 || !is_block_terminator(&insn) {
             continue;
         }
 
-        let gap_start = off + len;
-        if gap_start >= fw.content.len() {
+        let gap_start = off + insn.len();
+        if gap_start >= len {
             continue;
         }
-        if code_offsets.contains(&gap_start) || extra.contains(&gap_start) {
+        if coverage[gap_start] || extra.contains(&gap_start) {
             continue;
         }
 
@@ -187,22 +202,19 @@ pub fn fill_padding_gaps(
     // a block terminator; these are invisible to the forward pass above.
     // The NOP-only restriction still applies; non-NOP bytes terminate the scan.
     for &gap_end in boundary_offsets.iter() {
-        if gap_end == 0 || gap_end > fw.content.len() {
-            continue;
-        }
         let mut cur = gap_end;
         let mut nop_offs: Vec<usize> = Vec::new();
         loop {
-            let found = (1..=cur.min(2 + MAX_NOP_JMP_SKIP)).rev().find(|&len| {
-                let start = cur - len;
-                !code_offsets.contains(&start)
+            let found = (1..=cur.min(2 + MAX_NOP_JMP_SKIP)).rev().find(|&nlen| {
+                let start = cur - nlen;
+                !coverage[start]
                     && !extra.contains(&start)
-                    && padding_nop_len(&fw.content[start..cur]) == len
+                    && padding_nop_len(&fw.content[start..cur]) == nlen
             });
             match found {
-                Some(len) => {
-                    cur -= len;
-                    push_padding_nop(&mut nop_offs, cur, len, &fw.content);
+                Some(nlen) => {
+                    cur -= nlen;
+                    push_padding_nop(&mut nop_offs, cur, nlen, &fw.content);
                 }
                 None => break,
             }
