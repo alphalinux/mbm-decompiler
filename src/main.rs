@@ -245,6 +245,28 @@ fn main() -> Result<()> {
             off += 4;
         }
     }
+    // Protect non-TEXT data symbol regions.
+    // Bytes belonging to initialized data symbols (e.g. lexStateTable) can
+    // contain byte sequences that decode as 8+ valid x86 instructions ending
+    // at a block terminator, causing discover_uncovered_code to misclassify
+    // them as unreachable code. Protect each non-TEXT symbol's region
+    // [sym_va, next_sym_va) so those bytes are never classified as code.
+    {
+        let sym_vas: Vec<u32> = symbols.keys().copied().collect();
+        for (i, &va) in sym_vas.iter().enumerate() {
+            if symbols[&va].sym_type == vxworks::SYM_TYPE_TEXT {
+                continue;
+            }
+            let Some(start_off) = fw.va_to_offset(va) else {
+                continue;
+            };
+            let end_off = sym_vas
+                .get(i + 1)
+                .and_then(|&next_va| fw.va_to_offset(next_va))
+                .unwrap_or(fw.content.len());
+            protected_offsets.extend(start_off..end_off);
+        }
+    }
     let uncovered_entries = discover::discover_uncovered_code(
         &fw,
         &mut code_offsets,
