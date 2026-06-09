@@ -909,6 +909,30 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> BTreeSet<u32> {
         }
     }
 
+    // Remove labels that fall inside (not at the start of) a code instruction,
+    // unless they are also direct branch targets.
+    //
+    // A label at instruction_offset+1..+len-1 splits the instruction into
+    // individual db bytes, preventing branch-target operands from being emitted
+    // symbolically, which causes those targets to look unreferenced in the
+    // convergence pass and be incorrectly pruned.
+    //
+    // Branch targets are exempted: if a VA is simultaneously inside some
+    // instruction span AND the target of a direct branch, the label must be
+    // kept. Such contradictions arise when BFS disassembles string constants
+    // (e.g. symbol-table entries typed as TEXT) and produces overlapping fake
+    // instruction boundaries; removing the branch target would leave `je short
+    // 0x0011ebc1` (bare hex) in the output, which NASM/ld cannot relocate.
+    let insn_map = build_insn_map(ctx.cs, ctx.fw, ctx.code_offsets);
+    for (&off, &len) in &insn_map {
+        for delta in 1..len {
+            let va = ctx.fw.offset_to_va(off + delta);
+            if !branch_targets.contains(&va) {
+                labels.remove(&va);
+            }
+        }
+    }
+
     labels
 }
 
