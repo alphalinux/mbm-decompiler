@@ -37,14 +37,15 @@ fn bits_for(off: usize, bit16: &BTreeSet<usize>) -> u32 {
 }
 
 /// Generate all output files into `out_dir`.
-pub fn generate_output(ctx: &OutputContext, out_dir: &Path) -> Result<()> {
+pub fn generate_output(asm_string: &str, out_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(out_dir).context("create output dir")?;
 
     let asm_path = out_dir.join("firmware.nasm");
     let lds_path = out_dir.join("firmware.lds");
     let mk_path = out_dir.join("Makefile");
 
-    write_asm(ctx, &asm_path)?;
+    std::fs::write(&asm_path, asm_string)
+        .with_context(|| format!("Writing {}", asm_path.display()))?;
     write_lds(&lds_path)?;
     write_makefile(&mk_path)?;
 
@@ -150,7 +151,7 @@ fn emit_equ_block(out: &mut String, heading: &str, syms: Vec<(u32, &str)>) {
     writeln!(out).unwrap();
 }
 
-fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
+pub fn build_asm_string(ctx: &OutputContext) -> String {
     let mut out = String::with_capacity(64 * 1024 * 1024);
 
     let sym_map = SymbolMap {
@@ -919,7 +920,63 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
         }
     }
 
-    std::fs::write(path, out).with_context(|| format!("Writing {}", path.display()))
+    out
+}
+
+/// Fast structural scan: returns the subset of `ctx.auto_labels` that would be
+/// referenced in the output. Prunes auto-labels without building the whole
+/// output string, as `build_asm_string` + `referenced_auto_labels` would.
+///
+/// Conservative: scans every code instruction for branch/VA targets and every
+/// 4-byte-aligned non-code word for pointer references. May retain a few extra
+/// labels compared to the full string scan (no false negatives).
+pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
+    let content = &ctx.fw.content;
+    let insn_map = build_insn_map(ctx.fw, ctx.code_offsets, ctx.bit16_code_offsets);
+    let auto = ctx.auto_labels;
+    let mut refs: HashSet<u32> = HashSet::new();
+
+    // Code instructions: branch targets, VA immediates, absolute mem-refs.
+    for (&off, &ilen) in &insn_map {
+        if off + ilen > content.len() {
+            continue;
+        }
+        let va = ctx.fw.offset_to_va(off);
+        let bits = bits_for(off, ctx.bit16_code_offsets);
+        let insn = decode_insn_bits(&content[off..off + ilen], va, bits);
+        if insn.is_invalid() {
+            continue;
+        }
+        if let Some(t) = get_branch_target(&insn) {
+            if auto.contains(&t) {
+                refs.insert(t);
+            }
+        }
+        if let Some(imm) = find_va_immediate(&insn, |v| ctx.fw.contains_va(v)) {
+            if auto.contains(&imm) {
+                refs.insert(imm);
+            }
+        }
+        if let Some(mem) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v)) {
+            if auto.contains(&mem) {
+                refs.insert(mem);
+            }
+        }
+    }
+
+    // Data words: every 4-byte-aligned offset that does not start an instruction.
+    let mut off = 0usize;
+    while off + 4 <= content.len() {
+        if !insn_map.contains_key(&off) {
+            let word = read_u32_le(content, off);
+            if auto.contains(&word) {
+                refs.insert(word);
+            }
+        }
+        off += 4;
+    }
+
+    refs
 }
 
 fn emit_byte(b: u8, out: &mut String) {
@@ -1084,7 +1141,15 @@ fn collect_data_pointer_targets(
 /// Combines branch/call/immediate targets from code and data-pointer targets
 /// from data regions. Use with an `OutputContext` whose `auto_labels` is
 /// pre-set to an empty set (bootstrap call).
-pub fn compute_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
+///
+/// Returns `(labels, must_keep)` where `must_keep` is the subset of
+/// `collect_branch_targets` results (branch/call targets, VA immediates,
+/// absolute memory references) that must never be pruned, even if they
+/// appear unreferenced. A branch target can become unreferenced
+/// when a label falls inside its source instruction (splitting it into db
+/// bytes), which suppresses the `L_0x…` reference, but the label must still
+/// be defined so NASM resolves it without emitting an R_386_PC8 relocation.
+pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) {
     let bootstrap_map = SymbolMap {
         by_va: ctx.symbols,
         labels: &ctx.annotations.labels,
@@ -1124,7 +1189,7 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     // A label at instruction_offset+1..+len-1 splits the instruction into
     // individual db bytes, preventing branch-target operands from being emitted
     // symbolically, which causes those targets to look unreferenced in the
-    // convergence pass and be incorrectly pruned.
+    // pruning pass and be incorrectly pruned.
     //
     // Branch targets are exempted: if a VA is simultaneously inside some
     // instruction span AND the target of a direct branch, the label must be
@@ -1142,7 +1207,14 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
         }
     }
 
-    labels
+    // The must-keep set: branch targets that survived all pruning passes above.
+    let must_keep: HashSet<u32> = branch_targets
+        .iter()
+        .copied()
+        .filter(|va| labels.contains(va))
+        .collect();
+
+    (labels, must_keep)
 }
 
 /// Walk all code offsets and build a reverse call map:

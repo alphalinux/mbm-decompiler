@@ -18,7 +18,10 @@ mod vxworks;
 mod x86;
 
 use firmware::Firmware;
-use output::{OutputContext, compute_auto_labels, generate_output};
+use output::{
+    OutputContext, build_asm_string, collect_referenced_auto_labels, compute_auto_labels,
+    generate_output,
+};
 
 #[derive(Parser)]
 #[command(name = "mbm-decompiler")]
@@ -271,7 +274,7 @@ fn main() -> Result<()> {
     // Pre-compute auto-labels using initial code_offsets so their offsets can
     // serve as gap-fill boundaries. NOP instructions added by gap-fill don't
     // reference any VAs, so the set is stable across the fill.
-    let empty_labels = std::collections::HashSet::new();
+    let empty_labels = HashSet::new();
     let bootstrap_ctx = OutputContext {
         fw: &fw,
         symbols: &symbols,
@@ -284,7 +287,7 @@ fn main() -> Result<()> {
         annotations: &annotations,
         auto_labels: &empty_labels,
     };
-    let auto_labels = compute_auto_labels(&bootstrap_ctx);
+    let (auto_labels, must_keep) = compute_auto_labels(&bootstrap_ctx);
     for &va in &auto_labels {
         if let Some(off) = fw.va_to_offset(va) {
             boundary_offsets.insert(off);
@@ -310,21 +313,33 @@ fn main() -> Result<()> {
         100.0 * data_bytes as f64 / fw.content.len() as f64
     );
 
-    // ── Generate output ───────────────────────────────────────────────────
-    let ctx = OutputContext {
-        fw: &fw,
-        symbols: &symbols,
-        symtab_entries: &symtab_entries,
-        smv_entries: &smv_entries,
-        name_strings: &name_strings,
-        plain_name_strings: &plain_name_strings,
-        code_offsets: &code_offsets,
-        bit16_code_offsets: &bit16_code_offsets,
-        annotations: &annotations,
-        auto_labels: &auto_labels,
-    };
+    // ── Prune auto-labels: remove orphans ────────────────────────────────
+    let mut auto_labels = auto_labels;
+    macro_rules! make_ctx {
+        ($al:expr) => {
+            OutputContext {
+                fw: &fw,
+                symbols: &symbols,
+                symtab_entries: &symtab_entries,
+                smv_entries: &smv_entries,
+                name_strings: &name_strings,
+                plain_name_strings: &plain_name_strings,
+                code_offsets: &code_offsets,
+                bit16_code_offsets: &bit16_code_offsets,
+                annotations: &annotations,
+                auto_labels: $al,
+            }
+        };
+    }
+    // A fast structural scan (no string building) finds which labels are
+    // referenced. It reports candidate targets filtered by membership in
+    // auto_labels, so one pass is a fixed point.
+    let referenced = collect_referenced_auto_labels(&make_ctx!(&auto_labels));
+    auto_labels.retain(|va| referenced.contains(va) || must_keep.contains(va));
+    let asm_string = build_asm_string(&make_ctx!(&auto_labels));
 
-    generate_output(&ctx, &args.output)?;
+    // ── Generate output ───────────────────────────────────────────────────
+    generate_output(&asm_string, &args.output)?;
 
     println!("\nDone. Build with:  cd {} && make", args.output.display());
     println!(
