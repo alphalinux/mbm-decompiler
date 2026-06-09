@@ -290,6 +290,23 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out, "%macro MBM_ENTRY 6").unwrap();
     writeln!(out, "\tdd\t%1, %2, %3, %4, %5, %6").unwrap();
     writeln!(out, "%endmacro").unwrap();
+    // DIAG_PARAM: one row of diag_param_labels {group, id, name, count,
+    // params[8], link}, given as group, id, name, the used params, link.
+    // The count is the number of params given; the unused slots are zero.
+    writeln!(out, "%macro DIAG_PARAM 4-12").unwrap();
+    writeln!(out, "\tdd\t%1, %2, %3, %0 - 4").unwrap();
+    writeln!(out, "\t%rotate 3").unwrap();
+    writeln!(out, "\t%rep %0 - 4").unwrap();
+    writeln!(out, "\tdd\t%1").unwrap();
+    writeln!(out, "\t%rotate 1").unwrap();
+    writeln!(out, "\t%endrep").unwrap();
+    writeln!(out, "\ttimes 12 - %0 dd 0").unwrap();
+    writeln!(out, "\tdd\t%1").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    // DIAG_PARAM_DEFAULT: catch-all entry: group=id=count=link=0, all 8 param slots identical.
+    writeln!(out, "%macro DIAG_PARAM_DEFAULT 2").unwrap();
+    writeln!(out, "\tdd\t0, 0, %1, 0, %2, %2, %2, %2, %2, %2, %2, %2, 0").unwrap();
+    writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
     // VTABLE_ENTRY: one slot of a C++ virtual function table {vbase_offset, func}.
     writeln!(out, "%macro VTABLE_ENTRY 2").unwrap();
@@ -1051,6 +1068,101 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     )
                     .unwrap();
                     off += 24;
+                    continue;
+                }
+            }
+
+            // DIAG_PARAM: 13-dword diag_param_labels row {group, id, name, count, params[0..7], link}.
+            // DIAG_PARAM takes the first count params; trailing param slots must be zero.
+            if current_sym_name == "diag_param_labels"
+                && off.is_multiple_of(4)
+                && off + 52 <= len
+                && !has_named_label_inside(off, 52, ctx)
+            {
+                let d: [u32; 13] = read_dwords(content, off);
+                let count = d[3] as usize;
+                if d[0] < 0x10000
+                    && count <= 8
+                    && ctx.fw.contains_va(d[2])
+                    && (count..8).all(|i| d[4 + i] == 0)
+                {
+                    let base_va = ctx.fw.offset_to_va(off);
+                    emit_inner_label_equs(
+                        &mut out,
+                        &sym_map,
+                        base_va,
+                        52,
+                        &current_sym_name,
+                        current_sym_start_va,
+                    );
+                    let name = sym_map
+                        .name_for(d[2])
+                        .unwrap_or_else(|| format!("{:#010x}", d[2]));
+                    let link = sym_map
+                        .name_for(d[12])
+                        .unwrap_or_else(|| format!("{:#010x}", d[12]));
+                    if count == 0 {
+                        writeln!(
+                            out,
+                            "\tDIAG_PARAM\t{:#010x}, {:#010x}, {}, {}",
+                            d[0], d[1], name, link
+                        )
+                        .unwrap();
+                    } else {
+                        let params: Vec<String> = (0..count)
+                            .map(|i| {
+                                sym_map
+                                    .name_for(d[4 + i])
+                                    .unwrap_or_else(|| format!("{:#010x}", d[4 + i]))
+                            })
+                            .collect();
+                        writeln!(
+                            out,
+                            "\tDIAG_PARAM\t{:#010x}, {:#010x}, {}, {}, {}",
+                            d[0],
+                            d[1],
+                            name,
+                            params.join(", "),
+                            link
+                        )
+                        .unwrap();
+                    }
+                    off += 52;
+                    continue;
+                }
+            }
+
+            // DIAG_PARAM_DEFAULT: catch-all entry: group=id=count=link=0, all 8 param slots identical.
+            if current_sym_name == "diag_param_labels"
+                && off.is_multiple_of(4)
+                && off + 52 <= len
+                && !has_named_label_inside(off, 52, ctx)
+            {
+                let d: [u32; 13] = read_dwords(content, off);
+                if d[0] == 0
+                    && d[1] == 0
+                    && d[3] == 0
+                    && d[12] == 0
+                    && d[4] != 0
+                    && (4..12).all(|i| d[i] == d[4])
+                {
+                    let base_va = ctx.fw.offset_to_va(off);
+                    emit_inner_label_equs(
+                        &mut out,
+                        &sym_map,
+                        base_va,
+                        52,
+                        &current_sym_name,
+                        current_sym_start_va,
+                    );
+                    let name = sym_map
+                        .name_for(d[2])
+                        .unwrap_or_else(|| format!("{:#010x}", d[2]));
+                    let handler = sym_map
+                        .name_for(d[4])
+                        .unwrap_or_else(|| format!("{:#010x}", d[4]));
+                    writeln!(out, "\tDIAG_PARAM_DEFAULT\t{}, {}", name, handler).unwrap();
+                    off += 52;
                     continue;
                 }
             }
