@@ -13,13 +13,17 @@
 FIRMWARE    ?= ../GS1280/mbm_v2_7_7.bin
 OUTPUT_DIR  := output
 CARGO       := cargo
+DECOMPILER  := target/release/mbm-decompiler
 
 .PHONY: all decompile assemble check firmware.bin clean distclean
 
 all: check
 
-$(OUTPUT_DIR)/firmware.nasm: $(FIRMWARE)
-	$(CARGO) run -- $(FIRMWARE) --output $(OUTPUT_DIR)
+$(DECOMPILER): $(wildcard src/*.rs) Cargo.toml Cargo.lock
+	$(CARGO) build --release
+
+$(OUTPUT_DIR)/firmware.nasm: $(FIRMWARE) $(DECOMPILER)
+	$(DECOMPILER) $(FIRMWARE) --output $(OUTPUT_DIR)
 
 decompile: $(OUTPUT_DIR)/firmware.nasm
 
