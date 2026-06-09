@@ -160,21 +160,21 @@ pub fn format_instruction(insn: &Instruction, sym: &SymbolMap, bytes: &[u8], bit
     // The iced-x86 output already contains 'short'/'near' hints where needed;
     // we just substitute the hex address in that string.
     if (is_jmp || is_cond || is_call_insn) && insn.op0_kind() != OpKind::Memory {
-        if let Some(target) = get_branch_target(insn) {
-            if let Some(name) = sym.name_for(target) {
-                let replaced = replace_hex_imm(&nasm_text, target, &name);
-                // In 16-bit mode NasmFormatter shows the 16-bit segment offset
-                // (e.g. 0x7168) while target is the full firmware VA (0x00107168).
-                // If the full-VA replacement missed, retry with the low 16 bits.
-                let replaced = if replaced == nasm_text && insn.op0_kind() == OpKind::NearBranch16 {
-                    replace_hex_imm(&nasm_text, insn.near_branch16() as u32, &name)
-                } else {
-                    replaced
-                };
-                return format!("\t{}", replaced.trim_start());
-            }
+        if let Some(target) = get_branch_target(insn)
+            && let Some(name) = sym.name_for(target)
+        {
+            let replaced = replace_hex_imm(&nasm_text, target, &name);
+            // In 16-bit mode NasmFormatter shows the 16-bit segment offset
+            // (e.g. 0x7168) while target is the full firmware VA (0x00107168).
+            // If the full-VA replacement missed, retry with the low 16 bits.
+            let replaced = if replaced == nasm_text && insn.op0_kind() == OpKind::NearBranch16 {
+                replace_hex_imm(&nasm_text, insn.near_branch16() as u32, &name)
+            } else {
+                replaced
+            };
+            return format!("\t{}", align_operands(replaced.trim_start()));
         }
-        return format!("\t{}", nasm_text.trim_start());
+        return format!("\t{}", align_operands(nasm_text.trim_start()));
     }
 
     // Non-branch: substitute firmware VA immediates and memory references.
@@ -191,7 +191,17 @@ pub fn format_instruction(insn: &Instruction, sym: &SymbolMap, bytes: &[u8], bit
         text = replace_hex_va(&text, va, &name);
     }
 
-    format!("\t{}", text.trim_start())
+    format!("\t{}", align_operands(text.trim_start()))
+}
+
+/// Separate mnemonic from operands with a tab. With the caller's leading
+/// tab, operands start at column 16 when the mnemonic is at most 7
+/// characters.
+fn align_operands(text: &str) -> String {
+    match text.split_once(' ') {
+        Some((mnemonic, operands)) => format!("{mnemonic}\t{operands}"),
+        None => text.to_string(),
+    }
 }
 
 /// Format a `dd` data word, substituting a symbol name if the value is a known VA.

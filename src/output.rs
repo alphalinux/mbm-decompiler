@@ -481,7 +481,17 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         || is_call(&insn))
                         && get_branch_target(&insn).is_some_and(|t| sym_map.name_for(t).is_none());
                     if !force_raw && nasm_re_encodes_identically(slice, va, bits) {
-                        writeln!(out, "{formatted:<60} ; {raw_hex}").unwrap();
+                        // Align the hex comment at tab-stop column 56.
+                        // Compute visual column by simulating 8-stop tab expansion.
+                        let vis: usize = formatted.chars().fold(0, |col, c| {
+                            if c == '\t' {
+                                ((col / 8) + 1) * 8
+                            } else {
+                                col + 1
+                            }
+                        });
+                        let tabs = 7usize.saturating_sub(vis / 8).max(1);
+                        writeln!(out, "{formatted}{}\t; {raw_hex}", "\t".repeat(tabs - 1)).unwrap();
                     } else {
                         // NASM would re-encode differently (shorter, prefix-swap,
                         // opcode alias, etc.). Emit original bytes verbatim.
