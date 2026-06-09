@@ -15,7 +15,7 @@ use crate::format::{
 };
 use crate::vxworks::{SYM_TYPE_BSS, SmvEntry, Symbol, SymtabEntry};
 use crate::x86::{
-    decode_insn, find_absolute_mem_ref, find_va_immediate, get_branch_target, is_call,
+    decode_insn_bits, find_absolute_mem_ref, find_va_immediate, get_branch_target, is_call,
     is_conditional_branch, nasm_re_encodes_identically,
 };
 
@@ -27,8 +27,13 @@ pub struct OutputContext<'a> {
     pub name_strings: &'a BTreeMap<u32, String>,
     pub plain_name_strings: &'a BTreeMap<u32, String>,
     pub code_offsets: &'a BTreeSet<usize>,
+    pub bit16_code_offsets: &'a BTreeSet<usize>,
     pub annotations: &'a Annotations,
     pub auto_labels: &'a BTreeSet<u32>,
+}
+
+fn bits_for(off: usize, bit16: &BTreeSet<usize>) -> u32 {
+    if bit16.contains(&off) { 16 } else { 32 }
 }
 
 /// Generate all output files into `out_dir`.
@@ -245,12 +250,13 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     writeln!(out).unwrap();
 
     // Build the instruction-length map for code offsets.
-    let insn_map = build_insn_map(ctx.fw, ctx.code_offsets);
+    let insn_map = build_insn_map(ctx.fw, ctx.code_offsets, ctx.bit16_code_offsets);
 
     let content = &ctx.fw.content;
     let len = content.len();
     let mut off = 0usize;
     let mut last_was_code = false;
+    let mut current_bits: u32 = 32;
 
     while off < len {
         let va = ctx.fw.offset_to_va(off);
@@ -324,11 +330,16 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
         }
 
         if let Some(&insn_len) = insn_map.get(&off) {
+            let bits = bits_for(off, ctx.bit16_code_offsets);
+            if bits != current_bits {
+                writeln!(out, "\nBITS {bits}").unwrap();
+                current_bits = bits;
+            }
             // Code: disassemble and emit, unless a label falls inside the instruction's
             // bytes; that would make the label unreachable.
             if !has_label_inside(off, insn_len, ctx, &sym_map) {
                 let slice = &content[off..off + insn_len];
-                let insn = decode_insn(slice, va);
+                let insn = decode_insn_bits(slice, va, bits);
                 if !insn.is_invalid() {
                     // LEA ESI alignment NOPs: emit via NOPn macro. padding_nop_len also
                     // matches 0x90 and jmp-over-NOP runs, which stay as they are.
@@ -355,13 +366,13 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                             continue;
                         }
                     }
-                    let formatted = format_instruction(&insn, &sym_map, slice);
+                    let formatted = format_instruction(&insn, &sym_map, slice, bits);
                     let raw_hex: String = slice
                         .iter()
                         .map(|b| format!("{b:02x}"))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    if nasm_re_encodes_identically(slice, va) {
+                    if nasm_re_encodes_identically(slice, va, bits) {
                         writeln!(out, "{formatted:<60} ; {raw_hex}").unwrap();
                     } else {
                         // NASM would re-encode differently (shorter, prefix-swap,
@@ -770,7 +781,8 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> BTreeSet<
             continue;
         }
         let va = ctx.fw.offset_to_va(off);
-        let insn = decode_insn(&ctx.fw.content[off..], va);
+        let bits = bits_for(off, ctx.bit16_code_offsets);
+        let insn = decode_insn_bits(&ctx.fw.content[off..], va, bits);
         if insn.is_invalid() {
             continue;
         }
@@ -894,7 +906,7 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> BTreeSet<u32> {
     // (e.g. symbol-table entries typed as TEXT) and produces overlapping fake
     // instruction boundaries; removing the branch target would leave `je short
     // 0x0011ebc1` (bare hex) in the output, which NASM/ld cannot relocate.
-    let insn_map = build_insn_map(ctx.fw, ctx.code_offsets);
+    let insn_map = build_insn_map(ctx.fw, ctx.code_offsets, ctx.bit16_code_offsets);
     for (&off, &len) in &insn_map {
         for delta in 1..len {
             let va = ctx.fw.offset_to_va(off + delta);
@@ -917,7 +929,8 @@ fn collect_callers(ctx: &OutputContext) -> HashMap<u32, Vec<u32>> {
             continue;
         }
         let va = ctx.fw.offset_to_va(off);
-        let insn = decode_insn(&ctx.fw.content[off..], va);
+        let bits = bits_for(off, ctx.bit16_code_offsets);
+        let insn = decode_insn_bits(&ctx.fw.content[off..], va, bits);
         if insn.is_invalid() || !is_call(&insn) {
             continue;
         }

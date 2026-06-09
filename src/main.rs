@@ -58,7 +58,13 @@ fn main() -> Result<()> {
         .filter(|(_, s)| s.sym_type == vxworks::SYM_TYPE_TEXT)
         .filter(|(_, s)| !s.name.starts_with("_vt$"))
         .map(|(&va, _)| va);
-    let mut code_offsets = discover::discover_code(&fw, entry_points);
+    let mut code_offsets = discover::discover_code(&fw, entry_points, 32);
+
+    // Discover 16-bit code offsets from annotated entry points.
+    let bit16_entry_points = annotations.bit16_entries.iter().copied();
+    let bit16_code_offsets = discover::discover_code(&fw, bit16_entry_points, 16);
+    println!("16-bit code offsets: {}", bit16_code_offsets.len());
+    code_offsets.extend(&bit16_code_offsets);
 
     // Extend code coverage into inter-function alignment-NOP gaps.
     // Boundaries are: named symbols, already-discovered code offsets, and
@@ -82,6 +88,7 @@ fn main() -> Result<()> {
         name_strings: &name_strings,
         plain_name_strings: &plain_name_strings,
         code_offsets: &code_offsets,
+        bit16_code_offsets: &bit16_code_offsets,
         annotations: &annotations,
         auto_labels: &empty_labels,
     };
@@ -92,12 +99,17 @@ fn main() -> Result<()> {
         }
     }
 
-    discover::fill_padding_gaps(&fw, &mut code_offsets, &boundary_offsets);
+    discover::fill_padding_gaps(
+        &fw,
+        &mut code_offsets,
+        &boundary_offsets,
+        &bit16_code_offsets,
+    );
 
     println!("Code offsets discovered: {}", code_offsets.len());
 
     let data_bytes = fw.content.len()
-        - discover::build_insn_map(&fw, &code_offsets)
+        - discover::build_insn_map(&fw, &code_offsets, &bit16_code_offsets)
             .values()
             .sum::<usize>();
     println!(
@@ -115,6 +127,7 @@ fn main() -> Result<()> {
         name_strings: &name_strings,
         plain_name_strings: &plain_name_strings,
         code_offsets: &code_offsets,
+        bit16_code_offsets: &bit16_code_offsets,
         annotations: &annotations,
         auto_labels: &auto_labels,
     };

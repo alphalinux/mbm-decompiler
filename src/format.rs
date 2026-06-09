@@ -93,8 +93,8 @@ pub fn sanitize_sym(name: &str) -> String {
 /// - mod=10 disp32=0 (displ_size=4, disp=0, base present): insert `dword 0+`
 ///   so NASM keeps the 6-byte mod=10 form. Skip base=None; that is absolute
 ///   [disp32] addressing (mod=00 rm=5), not a zero-displaced register ref.
-fn format_with_nasm(bytes: &[u8], va: u64) -> String {
-    let mut decoder = Decoder::with_ip(32, bytes, va, DecoderOptions::NONE);
+fn format_with_nasm(bytes: &[u8], va: u64, bits: u32) -> String {
+    let mut decoder = Decoder::with_ip(bits, bytes, va, DecoderOptions::NONE);
     let insn = decoder.decode();
     let mut formatter = NasmFormatter::new();
     formatter.options_mut().set_show_branch_size(true);
@@ -125,6 +125,22 @@ fn format_with_nasm(bytes: &[u8], va: u64) -> String {
         output = format!("jmp strict near {}", &output["jmp ".len()..]);
     }
 
+    // In 16-bit mode, a leading 67h (a32) prefix on a non-memory instruction is
+    // redundant but must be reproduced for bit-identical output. NasmFormatter
+    // drops it (there is no memory operand to hint at 32-bit addressing), so
+    // prepend `a32` explicitly. Skip memory instructions: for those the 67h is
+    // meaningful and NasmFormatter already handles the address-size change; NASM
+    // would also reorder the segment-override byte, making the output non-identical.
+    if bits == 16 {
+        let single_67 = bytes.len() >= 2 && bytes[0] == 0x67 && bytes[1] != 0x67;
+        if single_67 && !output.contains("a32") {
+            let has_mem = (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory);
+            if !has_mem {
+                output = format!("a32 {output}");
+            }
+        }
+    }
+
     output
 }
 
@@ -133,8 +149,8 @@ fn format_with_nasm(bytes: &[u8], va: u64) -> String {
 /// Branch/call targets and firmware VA references are replaced with label names
 /// where known. Branch size hints (`short`/`near`) come from NasmFormatter
 /// and are preserved in the output so NASM assembles the original encoding.
-pub fn format_instruction(insn: &Instruction, sym: &SymbolMap, bytes: &[u8]) -> String {
-    let nasm_text = format_with_nasm(bytes, insn.ip());
+pub fn format_instruction(insn: &Instruction, sym: &SymbolMap, bytes: &[u8], bits: u32) -> String {
+    let nasm_text = format_with_nasm(bytes, insn.ip(), bits);
 
     let is_jmp = insn.mnemonic() == Mnemonic::Jmp;
     let is_cond = is_conditional_branch(insn);
@@ -147,6 +163,14 @@ pub fn format_instruction(insn: &Instruction, sym: &SymbolMap, bytes: &[u8]) -> 
         if let Some(target) = get_branch_target(insn) {
             if let Some(name) = sym.name_for(target) {
                 let replaced = replace_hex_imm(&nasm_text, target, &name);
+                // In 16-bit mode NasmFormatter shows the 16-bit segment offset
+                // (e.g. 0x7168) while target is the full firmware VA (0x00107168).
+                // If the full-VA replacement missed, retry with the low 16 bits.
+                let replaced = if replaced == nasm_text && insn.op0_kind() == OpKind::NearBranch16 {
+                    replace_hex_imm(&nasm_text, insn.near_branch16() as u32, &name)
+                } else {
+                    replaced
+                };
                 return format!("\t{}", replaced.trim_start());
             }
         }

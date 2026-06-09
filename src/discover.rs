@@ -10,12 +10,17 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use crate::firmware::Firmware;
 use crate::x86::{
-    decode_insn, get_branch_target, is_block_terminator, is_call, is_conditional_branch,
+    decode_insn_bits, get_branch_target, is_block_terminator, is_call, is_conditional_branch,
 };
 
-/// Run control-flow discovery. Returns the set of content offsets that
-/// contain (the first byte of) a discovered instruction.
-pub fn discover_code(fw: &Firmware, entry_vas: impl IntoIterator<Item = u32>) -> BTreeSet<usize> {
+/// Run control-flow discovery, decoding in `bits` (16 or 32) mode. Returns
+/// the set of content offsets that contain (the first byte of) a discovered
+/// instruction.
+pub fn discover_code(
+    fw: &Firmware,
+    entry_vas: impl IntoIterator<Item = u32>,
+    bits: u32,
+) -> BTreeSet<usize> {
     let mut code_offsets: BTreeSet<usize> = BTreeSet::new();
     let mut visited: HashSet<u32> = HashSet::new();
     let mut queue: VecDeque<u32> = entry_vas.into_iter().collect();
@@ -36,7 +41,7 @@ pub fn discover_code(fw: &Firmware, entry_vas: impl IntoIterator<Item = u32>) ->
                 break;
             }
 
-            let insn = decode_insn(&fw.content[off..], fw.offset_to_va(off));
+            let insn = decode_insn_bits(&fw.content[off..], fw.offset_to_va(off), bits);
             if insn.is_invalid() || insn.len() == 0 {
                 break;
             }
@@ -131,13 +136,16 @@ pub fn fill_padding_gaps(
     fw: &Firmware,
     code_offsets: &mut BTreeSet<usize>,
     boundary_offsets: &BTreeSet<usize>,
+    bit16_offsets: &BTreeSet<usize>,
 ) {
-    let insn_map = build_insn_map(fw, code_offsets);
+    let insn_map = build_insn_map(fw, code_offsets, bit16_offsets);
 
     let mut extra: BTreeSet<usize> = BTreeSet::new();
 
-    for (&off, &len) in &insn_map {
-        let insn = decode_insn(&fw.content[off..], fw.offset_to_va(off));
+    // The padding patterns are 32-bit encodings, and the gap would join
+    // code_offsets as 32-bit code, so skip the terminators of 16-bit blocks.
+    for (&off, &len) in insn_map.iter().filter(|(o, _)| !bit16_offsets.contains(o)) {
+        let insn = decode_insn_bits(&fw.content[off..], fw.offset_to_va(off), 32);
         if insn.is_invalid() || !is_block_terminator(&insn) {
             continue;
         }
@@ -207,13 +215,18 @@ pub fn fill_padding_gaps(
 /// For every content offset in `code_offsets`, disassemble and record the
 /// instruction length. Returns a BTreeMap from offset to instruction length.
 /// Used later to determine if a non-code offset is data.
-pub fn build_insn_map(fw: &Firmware, code_offsets: &BTreeSet<usize>) -> BTreeMap<usize, usize> {
+pub fn build_insn_map(
+    fw: &Firmware,
+    code_offsets: &BTreeSet<usize>,
+    bit16_offsets: &BTreeSet<usize>,
+) -> BTreeMap<usize, usize> {
     let mut map = BTreeMap::new();
     for &off in code_offsets {
         if off >= fw.content.len() {
             continue;
         }
-        let insn = decode_insn(&fw.content[off..], fw.offset_to_va(off));
+        let bits = if bit16_offsets.contains(&off) { 16 } else { 32 };
+        let insn = decode_insn_bits(&fw.content[off..], fw.offset_to_va(off), bits);
         if !insn.is_invalid() && insn.len() > 0 {
             map.insert(off, insn.len());
         }

@@ -23,14 +23,24 @@ pub struct Annotations {
     pub labels: HashMap<u32, String>,
     /// comments.json: comment text.
     pub comments: HashMap<u32, String>,
+    pub bit16_entries: Vec<u32>,
 }
 
 impl Annotations {
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
+        let bit16_entries_raw: Vec<String> = load_optional_json(&dir.join("bit16_entries.json"))?;
+        let bit16_entries: Vec<u32> = bit16_entries_raw
+            .iter()
+            .map(|s| {
+                parse_hex_addr(s).with_context(|| format!("Bad address in bit16_entries.json: {s}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         Ok(Self {
             functions: parse_addr_map(load_optional_json(&dir.join("functions.json"))?)?,
             labels: parse_addr_map(load_optional_json(&dir.join("labels.json"))?)?,
             comments: parse_addr_map(load_optional_json(&dir.join("comments.json"))?)?,
+            bit16_entries,
         })
     }
 

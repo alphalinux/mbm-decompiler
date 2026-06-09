@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! iced-x86 instruction classification and decoding helpers.
 
-use iced_x86::{Decoder, DecoderOptions, Encoder, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    CodeSize, Decoder, DecoderOptions, Encoder, Instruction, Mnemonic, OpKind, Register,
+};
 
-/// Decode one instruction from `bytes` at virtual address `va`.
+/// Decode one instruction from `bytes` at virtual address `va` using the given bit-width.
 /// Returns an invalid instruction (insn.is_invalid() == true) on failure.
-pub fn decode_insn(bytes: &[u8], va: u32) -> Instruction {
-    Decoder::with_ip(32, bytes, va as u64, DecoderOptions::NONE).decode()
+pub fn decode_insn_bits(bytes: &[u8], va: u32, bits: u32) -> Instruction {
+    Decoder::with_ip(bits, bytes, va as u64, DecoderOptions::NONE).decode()
 }
 
 /// Returns the byte count NASM would use to encode these bytes, which may be
@@ -30,7 +32,16 @@ pub fn decode_insn(bytes: &[u8], va: u32) -> Instruction {
 ///
 /// mod=01/10 disp=0 cases are handled by `format_with_nasm` (via `[byte 0+]`
 /// / `[dword 0+]` syntax) so no padding is needed for those.
-pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
+pub fn nasm_encoded_len(bytes: &[u8], bits: u32) -> usize {
+    if bits != 32 {
+        let insn = decode_insn_bits(bytes, 0, bits);
+        if insn.is_invalid() {
+            return bytes.len();
+        }
+        let mut encoder = Encoder::new(bits);
+        return encoder.encode(&insn, 0).unwrap_or(bytes.len());
+    }
+
     // Case 1: MOV Sreg (`8e /r`) prefixed with 66h. NASM drops the prefix.
     if bytes.len() >= 3 && bytes[0] == 0x66 && bytes[1] == 0x8e {
         return bytes.len() - 1;
@@ -165,7 +176,7 @@ pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
     // Use iced memory properties for reliable detection (raw byte scanning mis-fires
     // on opcodes like `a1` that encode the register in the opcode, not a ModRM).
     {
-        let insn = decode_insn(bytes, 0);
+        let insn = decode_insn_bits(bytes, 0, bits);
         if !insn.is_invalid() {
             let has_mem = (0..insn.op_count()).any(|j| insn.op_kind(j) == OpKind::Memory);
             if has_mem {
@@ -242,7 +253,7 @@ pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
                 bytes.get(pfx).copied()
             };
             if !first_op.map_or(false, |b| SRC_ADDR_OPS.contains(&b)) {
-                let insn = decode_insn(&bytes[pfx..], 0);
+                let insn = decode_insn_bits(&bytes[pfx..], 0, bits);
                 if !insn.is_invalid() {
                     let has_mem = (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory);
                     if !has_mem {
@@ -253,11 +264,11 @@ pub fn nasm_encoded_len(bytes: &[u8]) -> usize {
         }
     }
 
-    let insn = decode_insn(bytes, 0);
+    let insn = decode_insn_bits(bytes, 0, bits);
     if insn.is_invalid() {
         return bytes.len();
     }
-    let mut encoder = Encoder::new(32);
+    let mut encoder = Encoder::new(bits);
     encoder.encode(&insn, 0).unwrap_or(bytes.len())
 }
 
@@ -295,12 +306,37 @@ pub fn mem_operand_hint(insn: &Instruction) -> Option<&'static str> {
 /// should be used instead of the NASM text form.
 ///
 /// Branch and call displacements match only when encoded at the original IP.
-pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32) -> bool {
+pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32, bits: u32) -> bool {
+    if bits != 32 {
+        let insn = decode_insn_bits(bytes, ip, bits);
+        if insn.is_invalid() || insn.len() != bytes.len() {
+            return false;
+        }
+        let mut encoder = Encoder::new(bits);
+        if encoder.encode(&insn, ip as u64).is_err() {
+            return false;
+        }
+        let encoded = encoder.take_buffer();
+        if encoded == bytes {
+            return true;
+        }
+        // A redundant 67h (a32) prefix on a non-memory instruction is dropped by
+        // the iced encoder but reproduced by NASM when `a32` is prepended (see
+        // format_with_nasm). `a32` adds a single 67h, so accept only
+        // bytes == [0x67] ++ encoded.
+        let has_mem = (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory);
+        return !has_mem
+            && bytes.len() >= 2
+            && bytes[0] == 0x67
+            && bytes[1] != 0x67
+            && encoded == bytes[1..];
+    }
+
     // Decode first: required so the no-base SIB check can run before
     // nasm_encoded_len, which would otherwise reject it (iced predicts a
     // shorter base+index encoding, but nosplit in the formatter output
     // makes NASM preserve the original 7-byte no-base SIB form).
-    let insn = decode_insn(bytes, ip);
+    let insn = decode_insn_bits(bytes, ip, bits);
     if insn.is_invalid() || insn.len() != bytes.len() {
         return false;
     }
@@ -322,7 +358,7 @@ pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32) -> bool {
     }
 
     // If the NASM-predicted length differs, the re-encoded form will differ.
-    if nasm_encoded_len(bytes) != bytes.len() {
+    if nasm_encoded_len(bytes, bits) != bytes.len() {
         return false;
     }
 
@@ -379,7 +415,7 @@ pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32) -> bool {
     }
 
     // iced may reorder the operand-size (66h) and repeat (f2/f3) prefixes.
-    let mut enc = Encoder::new(32);
+    let mut enc = Encoder::new(bits);
     match enc.encode(&insn, ip as u64) {
         Ok(n) => {
             let buf = enc.take_buffer();
@@ -435,6 +471,14 @@ pub fn is_call(insn: &Instruction) -> bool {
 /// Returns None for indirect branches (through register or memory).
 pub fn get_branch_target(insn: &Instruction) -> Option<u32> {
     match insn.op0_kind() {
+        OpKind::NearBranch16 if insn.code_size() == CodeSize::Code16 => {
+            // 16-bit mode: near_branch16 is a 16-bit segment offset.
+            // Reconstruct the full firmware VA by keeping the high 16 bits of
+            // the instruction's IP (segment base) and replacing the low 16 bits.
+            let seg_base = insn.ip() as u32 & 0xFFFF_0000;
+            Some(seg_base | insn.near_branch16() as u32)
+        }
+        // 32-bit mode with a 66h prefix: the CPU truncates EIP to 16 bits.
         OpKind::NearBranch16 => Some(insn.near_branch16() as u32),
         OpKind::NearBranch32 => Some(insn.near_branch32()),
         _ => None,
