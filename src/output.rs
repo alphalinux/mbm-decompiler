@@ -257,6 +257,44 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out, "\tdd\t%1, %2, %3").unwrap();
     writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
+    // PPP_ENTRY: one row of the VxWorks struct protent table {protocol_id, init, input, protrej, printpkt, name_ptr}.
+    writeln!(out, "%macro PPP_ENTRY 6").unwrap();
+    writeln!(out, "\tdd\t%1, %2, %3, %4, %5, %6").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
+    // CMD_ENTRY: one row of a CLI command table {name_ptr, flags, cmd, usg, help, extra}.
+    writeln!(out, "%macro CMD_ENTRY 6").unwrap();
+    writeln!(out, "\tdd\t%1, %2, %3, %4, %5, %6").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    // CMD_SENTINEL: 6-dword null terminator at the end of a CMD_ENTRY table.
+    writeln!(out, "%macro CMD_SENTINEL 0").unwrap();
+    writeln!(out, "\ttimes 6 dd\t0x00000000").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    // CMD_GROUP: one row of a CLI command group table {name_ptr, flags, usg, subtable_ptr, d4, d5}.
+    writeln!(out, "%macro CMD_GROUP 6").unwrap();
+    writeln!(out, "\tdd\t%1, %2, %3, %4, %5, %6").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
+    // VTABLE_ENTRY: one slot of a C++ virtual function table {vbase_offset, func}.
+    writeln!(out, "%macro VTABLE_ENTRY 2").unwrap();
+    writeln!(out, "\tdd\t%1, %2").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
+    // FRU_ENTRY: one row of a FRU descriptor table {name_ptr, fru_code}.
+    writeln!(out, "%macro FRU_ENTRY 2").unwrap();
+    writeln!(out, "\tdd\t%1, %2").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    // FRU_SENTINEL: {0, code} terminator after the last FRU_ENTRY.
+    writeln!(out, "%macro FRU_SENTINEL 1").unwrap();
+    writeln!(out, "\tdd\t0x00000000, %1").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
+    // PMUS_ENTRY: one row of pmuscmdtbl {command_code, handler, reserved},
+    // with reserved zero.
+    writeln!(out, "%macro PMUS_ENTRY 2").unwrap();
+    writeln!(out, "\tdd\t%1, %2, 0").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
     // BSS symbols live in RAM (outside firmware image); define as absolute equates
     // so VXSYM entries and data dd references can use their names.
     let bss_syms = (ctx.symbols.values())
@@ -301,6 +339,8 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     // True when the previous data emission was a float triplet, which allows the last
     // triplet in a run to be annotated without requiring a lookahead.
     let mut in_float_run = false;
+    let mut last_was_cmd_row = false;
+    let mut last_was_fru_entry = false;
 
     while off < len {
         let va = ctx.fw.offset_to_va(off);
@@ -703,6 +743,179 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 }
             }
 
+            // PPP_ENTRY: 6-dword struct protent row {protocol_id, init, input, protrej, printpkt, name_ptr}.
+            // d[0] → protocol_id (0 < x < 0x10000); d[1..4] → named TEXT handlers; d[5] → name string VA.
+            if off % 4 == 0 && off + 24 <= len && !has_label_inside(off, 24, ctx, &sym_map) {
+                let d: [u32; 6] = read_dwords(content, off);
+                let is_ppp_entry = d[0] > 0
+                    && d[0] < 0x10000
+                    && (1..5).all(|i| ctx.symbols.contains_key(&d[i]))
+                    && ctx.fw.contains_va(d[5]);
+                if is_ppp_entry {
+                    let name = sym_map
+                        .name_for(d[5])
+                        .unwrap_or_else(|| format!("{:#010x}", d[5]));
+                    let funcs: Vec<String> = (1..5)
+                        .map(|i| {
+                            sym_map
+                                .name_for(d[i])
+                                .unwrap_or_else(|| format!("{:#010x}", d[i]))
+                        })
+                        .collect();
+                    writeln!(
+                        out,
+                        "\tPPP_ENTRY\t{:#010x}, {}, {}",
+                        d[0],
+                        funcs.join(", "),
+                        name
+                    )
+                    .unwrap();
+                    off += 24;
+                    continue;
+                }
+            }
+
+            // CMD_ENTRY: 6-dword CLI command table row {name_ptr, access_flags, cmd, usg, help, extra}.
+            // d[2] → cmd_* handler; d[3] → usg_* usage string; d[4] → help_* help handler.
+            // These rows emit no interior equs, so reject any label inside.
+            if off.is_multiple_of(4) && off + 24 <= len && !has_label_inside(off, 24, ctx, &sym_map)
+            {
+                let d: [u32; 6] = read_dwords(content, off);
+                let n2 = sym_map.name_for(d[2]);
+                let n3 = sym_map.name_for(d[3]);
+                let n4 = sym_map.name_for(d[4]);
+                let is_cmd_entry = ctx.fw.contains_va(d[0])
+                    && n2.as_deref().is_some_and(|n| n.starts_with("cmd_"))
+                    && n3.as_deref().is_some_and(|n| n.starts_with("usg_"))
+                    && n4.as_deref().is_some_and(|n| n.starts_with("help_"));
+                if is_cmd_entry {
+                    let d0 = sym_map
+                        .name_for(d[0])
+                        .unwrap_or_else(|| format!("{:#010x}", d[0]));
+                    writeln!(
+                        out,
+                        "\tCMD_ENTRY\t{d0}, {:#010x}, {}, {}, {}, {:#010x}",
+                        d[1],
+                        n2.unwrap(),
+                        n3.unwrap(),
+                        n4.unwrap(),
+                        d[5]
+                    )
+                    .unwrap();
+                    last_was_cmd_row = true;
+                    off += 24;
+                    continue;
+                }
+            }
+
+            // CMD_GROUP: 6-dword CLI command group table row {name_ptr, flags, usg, subtable_ptr, d4, d5}.
+            // d[2] → usg_* usage string; d[3] → pointer to CMD_ENTRY subtable.
+            // These rows emit no interior equs, so reject any label inside.
+            if off.is_multiple_of(4) && off + 24 <= len && !has_label_inside(off, 24, ctx, &sym_map)
+            {
+                let d: [u32; 6] = read_dwords(content, off);
+                let n2 = sym_map.name_for(d[2]);
+                let is_cmd_group = ctx.fw.contains_va(d[0])
+                    && n2.as_deref().is_some_and(|n| n.starts_with("usg_"))
+                    && ctx.fw.contains_va(d[3]);
+                if is_cmd_group {
+                    let d0 = sym_map
+                        .name_for(d[0])
+                        .unwrap_or_else(|| format!("{:#010x}", d[0]));
+                    let d3 = sym_map
+                        .name_for(d[3])
+                        .unwrap_or_else(|| format!("{:#010x}", d[3]));
+                    writeln!(
+                        out,
+                        "\tCMD_GROUP\t{d0}, {:#010x}, {}, {d3}, {:#010x}, {:#010x}",
+                        d[1],
+                        n2.unwrap(),
+                        d[4],
+                        d[5]
+                    )
+                    .unwrap();
+                    last_was_cmd_row = true;
+                    off += 24;
+                    continue;
+                }
+            }
+
+            // VTABLE_ENTRY: 2-dword C++ virtual function table slot {vbase_offset, func}.
+            // Only emit within _vt$* symbol regions where d[1] is a named function and
+            // d[0] is a small offset (<0x10000); this covers both zero and non-zero vbase
+            // adjustments used by multiple-inheritance vtables.
+            if current_sym_name.starts_with("_vt$")
+                && off.is_multiple_of(4)
+                && off + 8 <= len
+                && !has_label_inside(off, 8, ctx, &sym_map)
+            {
+                let d0 = read_u32_le(content, off);
+                let d1 = read_u32_le(content, off + 4);
+                if d0 < 0x10000
+                    && let Some(d1_name) = sym_map.name_for(d1)
+                {
+                    writeln!(out, "\tVTABLE_ENTRY\t{d0:#010x}, {d1_name}").unwrap();
+                    off += 8;
+                    continue;
+                }
+            }
+
+            // FRU_SENTINEL: {0, code} terminator after the last FRU_ENTRY, with
+            // 0 < code < 0x10000.
+            if last_was_fru_entry
+                && current_sym_name.starts_with("FRUS_")
+                && off.is_multiple_of(4)
+                && off + 8 <= len
+            {
+                let d0 = read_u32_le(content, off);
+                let d1 = read_u32_le(content, off + 4);
+                if d0 == 0 && d1 > 0 && d1 < 0x10000 {
+                    writeln!(out, "\tFRU_SENTINEL\t{d1:#010x}").unwrap();
+                    last_was_fru_entry = false;
+                    off += 8;
+                    continue;
+                }
+            }
+
+            // FRU_ENTRY: 2-dword FRU descriptor table row {name_ptr, fru_code}.
+            // Only emit within FRUS_* symbol regions.
+            if current_sym_name.starts_with("FRUS_")
+                && off.is_multiple_of(4)
+                && off + 8 <= len
+                && !has_label_inside(off, 8, ctx, &sym_map)
+            {
+                let d0 = read_u32_le(content, off);
+                let d1 = read_u32_le(content, off + 4);
+                if ctx.fw.contains_va(d0) && d1 < 0x10000 {
+                    let d0_name = sym_map
+                        .name_for(d0)
+                        .unwrap_or_else(|| format!("{:#010x}", d0));
+                    writeln!(out, "\tFRU_ENTRY\t{d0_name}, {d1:#010x}").unwrap();
+                    last_was_fru_entry = true;
+                    off += 8;
+                    continue;
+                }
+            }
+
+            // PMUS_ENTRY: 3-dword pmus command table row {command_code, handler, reserved}.
+            // Only emit within pmuscmdtbl: d[0] is a large command code, d[1] is a named handler,
+            // d[2] is reserved (0).
+            if current_sym_name == "pmuscmdtbl"
+                && off.is_multiple_of(4)
+                && off + 12 <= len
+                && !has_label_inside(off, 12, ctx, &sym_map)
+            {
+                let d: [u32; 3] = read_dwords(content, off);
+                if d[0] > 0x10000 && ctx.symbols.contains_key(&d[1]) && d[2] == 0 {
+                    let handler = sym_map
+                        .name_for(d[1])
+                        .unwrap_or_else(|| format!("{:#010x}", d[1]));
+                    writeln!(out, "\tPMUS_ENTRY\t{:#010x}, {}", d[0], handler).unwrap();
+                    off += 12;
+                    continue;
+                }
+            }
+
             // Alignment NOP patterns in data regions (gap-filling didn't reach these).
             {
                 // NOP1 run: 0x90 × N. Compress to `times N nop` when N > 1.
@@ -777,6 +990,20 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         off += total;
                         continue;
                     }
+                }
+            }
+
+            // CMD_SENTINEL: 6 zero dwords terminating a CMD_ENTRY table.
+            if last_was_cmd_row {
+                last_was_cmd_row = false;
+                if off.is_multiple_of(4)
+                    && off + 24 <= len
+                    && content[off..off + 24].iter().all(|&b| b == 0)
+                    && !has_named_label_inside(off, 24, ctx)
+                {
+                    writeln!(out, "\tCMD_SENTINEL").unwrap();
+                    off += 24;
+                    continue;
                 }
             }
 
