@@ -252,6 +252,11 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out, "\tdd\t%1, %2, %3, %4").unwrap();
     writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
+    // CTYPE_ENTRY: one row of the __ctype parameter-type dispatch table {descriptor, type_id, proc}.
+    writeln!(out, "%macro CTYPE_ENTRY 3").unwrap();
+    writeln!(out, "\tdd\t%1, %2, %3").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
     // BSS symbols live in RAM (outside firmware image); define as absolute equates
     // so VXSYM entries and data dd references can use their names.
     let bss_syms = (ctx.symbols.values())
@@ -668,6 +673,32 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     )
                     .unwrap();
                     off += 16;
+                    continue;
+                }
+            }
+
+            // CTYPE_ENTRY: 3-dword row of the __ctype parameter-type dispatch table.
+            // Layout: {descriptor_ptr, type_id, proc_func}
+            // d[0] → firmware VA (descriptor); d[2] → named proc_* handler function.
+            if off.is_multiple_of(4) && off + 12 <= len && !has_label_inside(off, 12, ctx, &sym_map)
+            {
+                let d: [u32; 3] = read_dwords(content, off);
+                let d2_name = sym_map.name_for(d[2]);
+                let is_ctype_entry = ctx.fw.contains_va(d[0])
+                    && ctx.fw.contains_va(d[2])
+                    && d2_name.as_deref().is_some_and(|n| n.starts_with("proc_"));
+                if is_ctype_entry {
+                    let d0 = sym_map
+                        .name_for(d[0])
+                        .unwrap_or_else(|| format!("{:#010x}", d[0]));
+                    writeln!(
+                        out,
+                        "\tCTYPE_ENTRY\t{d0}, {:#010x}, {}",
+                        d[1],
+                        d2_name.unwrap()
+                    )
+                    .unwrap();
+                    off += 12;
                     continue;
                 }
             }
