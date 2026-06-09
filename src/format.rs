@@ -6,7 +6,7 @@
 //! then substitutes symbolic label names for firmware VA immediates and
 //! memory references.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, Mnemonic, NasmFormatter, OpKind};
@@ -22,11 +22,11 @@ pub struct SymbolMap<'a> {
     pub labels: &'a std::collections::HashMap<u32, String>,
     /// Auto-generated `L_0x...` labels: branch, call, immediate, memory
     /// operand and data pointer targets.
-    pub auto_labels: &'a BTreeSet<u32>,
+    pub auto_labels: &'a HashSet<u32>,
     /// VxWorks `_identifier\0` name strings: VA → identifier (without leading `_`).
-    pub name_strings: &'a BTreeMap<u32, String>,
+    pub name_strings: &'a HashMap<u32, String>,
     /// Plain `identifier\0` name strings (no leading `_`) referenced by SMV entries.
-    pub plain_name_strings: &'a BTreeMap<u32, String>,
+    pub plain_name_strings: &'a HashMap<u32, String>,
 }
 
 impl<'a> SymbolMap<'a> {

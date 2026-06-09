@@ -9,7 +9,7 @@
 //! first two words, but name+value are always at offsets 0 and 4, so a 4-byte-
 //! aligned scan finds every entry regardless of the true entry stride.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::firmware::Firmware;
 
@@ -57,9 +57,9 @@ pub struct SmvEntry {
 /// - `BTreeMap<usize, SymtabEntry>` keyed by entry content-offset for VXSYM emission
 ///   (all entries recorded, including aliases that share a value-VA).
 /// - `BTreeMap<usize, SmvEntry>` keyed by entry content-offset for SMV emission.
-/// - `BTreeMap<u32, String>` mapping each `_identifier\0` string's start VA to the
+/// - `HashMap<u32, String>` mapping each `_identifier\0` string's start VA to the
 ///   identifier (without the leading `_`). Used to emit `.asciz` in the output.
-/// - `BTreeMap<u32, String>` mapping each plain `identifier\0` string's start VA
+/// - `HashMap<u32, String>` mapping each plain `identifier\0` string's start VA
 ///   (no leading `_`) referenced by an SMV entry to the identifier string.
 pub fn parse_symbol_table(
     fw: &Firmware,
@@ -67,11 +67,11 @@ pub fn parse_symbol_table(
     BTreeMap<u32, Symbol>,
     BTreeMap<usize, SymtabEntry>,
     BTreeMap<usize, SmvEntry>,
-    BTreeMap<u32, String>,
-    BTreeMap<u32, String>,
+    HashMap<u32, String>,
+    HashMap<u32, String>,
 ) {
     // Step 1: collect every "_identifier\0" string and its VA.
-    let mut name_va_map: BTreeMap<u32, String> = BTreeMap::new();
+    let mut name_va_map: HashMap<u32, String> = HashMap::new();
 
     let data = &fw.content;
     let mut i = 0;
@@ -153,7 +153,7 @@ pub fn parse_symbol_table(
     //   +20: initializer (0 or firmware VA)
     let mut smv_entries: BTreeMap<usize, SmvEntry> = BTreeMap::new();
     // Plain identifier\0 strings (no leading '_') referenced by SMV entries.
-    let mut smv_plain_names: BTreeMap<u32, String> = BTreeMap::new();
+    let mut smv_plain_names: HashMap<u32, String> = HashMap::new();
     for off in (0..data.len().saturating_sub(23)).step_by(4) {
         // Skip if a VXSYM entry already starts here.
         if entries.contains_key(&off) {
@@ -236,7 +236,7 @@ pub fn parse_symbol_table(
     // _identifier\0 pattern (e.g. 0x00325f00 → 00 5f 32 00 → preceding-NUL + "_2\0"),
     // causing has_label_inside() to block VXSYM emission for the entry that contains
     // them. Keeping only referenced strings eliminates all such false positives.
-    let referenced: std::collections::BTreeSet<u32> = entries
+    let referenced: BTreeSet<u32> = entries
         .values()
         .map(|e| e.name_ptr)
         .chain(smv_entries.values().map(|e| e.name_ptr))

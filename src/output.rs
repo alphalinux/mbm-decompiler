@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Output generation: firmware.nasm, firmware.lds, Makefile.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
@@ -24,12 +24,12 @@ pub struct OutputContext<'a> {
     pub symbols: &'a BTreeMap<u32, Symbol>,
     pub symtab_entries: &'a BTreeMap<usize, SymtabEntry>,
     pub smv_entries: &'a BTreeMap<usize, SmvEntry>,
-    pub name_strings: &'a BTreeMap<u32, String>,
-    pub plain_name_strings: &'a BTreeMap<u32, String>,
+    pub name_strings: &'a HashMap<u32, String>,
+    pub plain_name_strings: &'a HashMap<u32, String>,
     pub code_offsets: &'a BTreeSet<usize>,
     pub bit16_code_offsets: &'a BTreeSet<usize>,
     pub annotations: &'a Annotations,
-    pub auto_labels: &'a BTreeSet<u32>,
+    pub auto_labels: &'a HashSet<u32>,
 }
 
 fn bits_for(off: usize, bit16: &BTreeSet<usize>) -> u32 {
@@ -999,8 +999,8 @@ fn has_label_inside(off: usize, len: usize, ctx: &OutputContext, sym_map: &Symbo
 /// - direct branch/call targets
 /// - firmware VA immediates in non-branch instructions (push, mov, cmp, etc.)
 /// - firmware VA memory references [abs32]
-fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> BTreeSet<u32> {
-    let mut targets = BTreeSet::new();
+fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u32> {
+    let mut targets = HashSet::new();
 
     for &off in ctx.code_offsets {
         if off >= ctx.fw.content.len() {
@@ -1053,7 +1053,7 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> BTreeSet<
 fn collect_data_pointer_targets(
     ctx: &OutputContext,
     sym_map: &SymbolMap,
-    targets: &mut BTreeSet<u32>,
+    targets: &mut HashSet<u32>,
 ) {
     let content = &ctx.fw.content;
     let len = content.len();
@@ -1084,11 +1084,11 @@ fn collect_data_pointer_targets(
 /// Combines branch/call/immediate targets from code and data-pointer targets
 /// from data regions. Use with an `OutputContext` whose `auto_labels` is
 /// pre-set to an empty set (bootstrap call).
-pub fn compute_auto_labels(ctx: &OutputContext) -> BTreeSet<u32> {
+pub fn compute_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     let bootstrap_map = SymbolMap {
         by_va: ctx.symbols,
         labels: &ctx.annotations.labels,
-        auto_labels: &BTreeSet::new(),
+        auto_labels: &HashSet::new(),
         name_strings: ctx.name_strings,
         plain_name_strings: ctx.plain_name_strings,
     };

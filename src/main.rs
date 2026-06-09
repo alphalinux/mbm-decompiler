@@ -271,7 +271,7 @@ fn main() -> Result<()> {
     // Pre-compute auto-labels using initial code_offsets so their offsets can
     // serve as gap-fill boundaries. NOP instructions added by gap-fill don't
     // reference any VAs, so the set is stable across the fill.
-    let empty_labels = std::collections::BTreeSet::new();
+    let empty_labels = std::collections::HashSet::new();
     let bootstrap_ctx = OutputContext {
         fw: &fw,
         symbols: &symbols,
