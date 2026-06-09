@@ -11,6 +11,12 @@ pub fn decode_insn_bits(bytes: &[u8], va: u32, bits: u32) -> Instruction {
     Decoder::with_ip(bits, bytes, va as u64, DecoderOptions::NONE).decode()
 }
 
+/// Decode one instruction from `bytes` at virtual address `va`.
+/// Returns an invalid instruction (insn.is_invalid() == true) on failure.
+pub fn decode_insn(bytes: &[u8], va: u32) -> Instruction {
+    decode_insn_bits(bytes, va, 32)
+}
+
 /// Returns the byte count NASM would use to encode these bytes, which may be
 /// shorter than the original when NASM selects a more compact form.
 ///

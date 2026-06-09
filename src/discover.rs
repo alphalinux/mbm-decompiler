@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use crate::firmware::Firmware;
 use crate::x86::{
-    decode_insn_bits, get_branch_target, is_block_terminator, is_call, is_conditional_branch,
+    decode_insn, decode_insn_bits, get_branch_target, is_block_terminator, is_call,
+    is_conditional_branch,
 };
 
 /// Run control-flow discovery, decoding in `bits` (16 or 32) mode. Returns
@@ -224,6 +225,127 @@ pub fn fill_padding_gaps(
     }
 
     code_offsets.extend(extra);
+}
+
+/// Scan uncovered byte spans for unreachable 32-bit code via linear disassembly.
+///
+/// After control-flow BFS from all symbol entry points, some code remains
+/// uncovered because it is only reachable via function pointers in data
+/// regions; no exported symbol points to it. Scan every 4-byte-aligned
+/// uncovered offset and attempt linear decode: if at least `MIN_INSNS` valid
+/// 32-bit instructions decode and the run ends at a block terminator or
+/// merges into already-known code, classify the run as code.
+///
+/// Returns the VA of each newly detected entry point; the caller should run a
+/// follow-up `discover_code` pass to pick up any callees reachable from those
+/// entry points.
+pub fn discover_uncovered_code(
+    fw: &Firmware,
+    code_offsets: &mut BTreeSet<usize>,
+    bit16_offsets: &BTreeSet<usize>,
+    protected_offsets: &HashSet<usize>,
+) -> Vec<u32> {
+    const MIN_INSNS: usize = 8;
+    const MAX_INSNS: usize = 256;
+
+    let content = &fw.content;
+    let len = content.len();
+
+    // Flat byte-indexed coverage array replaces BTree range queries in the inner
+    // loop. O(log n) range lookups were the dominant cost; O(1) array access
+    // eliminates them entirely.
+    //   0 = uncovered
+    //   1 = start of a known instruction  (merge target → accept if count ≥ MIN)
+    //   2 = interior byte of an instruction (cursor landed inside → reject)
+    let mut coverage = vec![0u8; len];
+    for &off in code_offsets.iter() {
+        if off >= len {
+            continue;
+        }
+        let bits = if bit16_offsets.contains(&off) { 16 } else { 32 };
+        let insn = decode_insn_bits(&content[off..], fw.offset_to_va(off), bits);
+        if insn.is_invalid() || insn.len() == 0 {
+            continue;
+        }
+        if coverage[off] == 0 {
+            coverage[off] = 1;
+        }
+        for c in &mut coverage[off + 1..off + insn.len()] {
+            if *c == 0 {
+                *c = 2;
+            }
+        }
+    }
+
+    let mut entries: Vec<u32> = Vec::new();
+    let mut off = 0usize;
+
+    while off + 4 <= len {
+        if coverage[off] != 0 || bit16_offsets.contains(&off) {
+            off += 4;
+            continue;
+        }
+
+        let entry_va = fw.offset_to_va(off);
+        let mut cur = off;
+        let mut count = 0usize;
+        let mut run: Vec<(usize, usize)> = Vec::new();
+        let mut consecutive_zero_decodes = 0usize;
+
+        let accepted = loop {
+            if cur >= len || count >= MAX_INSNS {
+                break false;
+            }
+            match coverage[cur] {
+                1 => break count >= MIN_INSNS, // merge into known code
+                2 => break false,              // inside an instruction's bytes
+                _ => {}
+            }
+            let insn = decode_insn(&content[cur..], fw.offset_to_va(cur));
+            if insn.is_invalid() || insn.len() == 0 {
+                break false;
+            }
+            if insn.len() == 2 && content[cur] == 0x00 && cur + 1 < len && content[cur + 1] == 0x00
+            {
+                consecutive_zero_decodes += 1;
+                if consecutive_zero_decodes >= 3 {
+                    break false;
+                }
+            } else {
+                consecutive_zero_decodes = 0;
+            }
+            run.push((cur, insn.len()));
+            count += 1;
+            let term = is_block_terminator(&insn);
+            cur += insn.len();
+            if term {
+                break count >= MIN_INSNS;
+            }
+        };
+
+        // Reject if any byte in the run is protected or overlaps existing code.
+        let overlaps_protected = run.iter().any(|&(start, insn_len)| {
+            (start..start + insn_len)
+                .any(|b| protected_offsets.contains(&b) || (b != start && coverage[b] != 0))
+        });
+
+        if accepted && !overlaps_protected {
+            entries.push(entry_va);
+            for &(start, insn_len) in &run {
+                if coverage[start] == 0 {
+                    coverage[start] = 1;
+                }
+                for c in &mut coverage[start + 1..start + insn_len] {
+                    if *c == 0 {
+                        *c = 2;
+                    }
+                }
+            }
+        }
+        off += 4;
+    }
+
+    entries
 }
 
 /// For every content offset in `code_offsets`, disassemble and record the
