@@ -274,6 +274,22 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out, "%macro CMD_GROUP 6").unwrap();
     writeln!(out, "\tdd\t%1, %2, %3, %4, %5, %6").unwrap();
     writeln!(out, "%endmacro").unwrap();
+    // DIAG_ENTRY: one row of diagtbl {group, id, func, period, enabled}.
+    writeln!(out, "%macro DIAG_ENTRY 5").unwrap();
+    writeln!(out, "\tdd\t%1, %2, %3, %4, %5").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    // DIAG_SENTINEL: 5-dword null terminator at the end of a DIAG_ENTRY table.
+    writeln!(out, "%macro DIAG_SENTINEL 0").unwrap();
+    writeln!(out, "\ttimes 5 dd\t0x00000000").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    // STAT_ENTRY: one row of statTbl {0, name_ptr, stat_code, 0}.
+    writeln!(out, "%macro STAT_ENTRY 2").unwrap();
+    writeln!(out, "\tdd\t0, %1, %2, 0").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    // MBM_ENTRY: one row of mbm_table/blank_table {id, enabled, type, value, d4, d5}.
+    writeln!(out, "%macro MBM_ENTRY 6").unwrap();
+    writeln!(out, "\tdd\t%1, %2, %3, %4, %5, %6").unwrap();
+    writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
     // VTABLE_ENTRY: one slot of a C++ virtual function table {vbase_offset, func}.
     writeln!(out, "%macro VTABLE_ENTRY 2").unwrap();
@@ -340,6 +356,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     // triplet in a run to be annotated without requiring a lookahead.
     let mut in_float_run = false;
     let mut last_was_cmd_row = false;
+    let mut last_was_diag_entry = false;
     let mut last_was_fru_entry = false;
 
     while off < len {
@@ -926,6 +943,70 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 }
             }
 
+            // DIAG_ENTRY: 5-dword diagnostic table row {group, id, func, period, enabled}.
+            if current_sym_name == "diagtbl"
+                && off.is_multiple_of(4)
+                && off + 20 <= len
+                && !has_label_inside(off, 20, ctx, &sym_map)
+            {
+                let d: [u32; 5] = read_dwords(content, off);
+                if ctx.fw.contains_va(d[2]) && d[0] < 0x10000 && d[1] < 0x10000 && d[4] <= 1 {
+                    let func = sym_map
+                        .name_for(d[2])
+                        .unwrap_or_else(|| format!("{:#010x}", d[2]));
+                    writeln!(
+                        out,
+                        "\tDIAG_ENTRY\t{:#010x}, {:#010x}, {}, {:#010x}, {:#010x}",
+                        d[0], d[1], func, d[3], d[4]
+                    )
+                    .unwrap();
+                    last_was_diag_entry = true;
+                    off += 20;
+                    continue;
+                }
+            }
+
+            // STAT_ENTRY: 4-dword statistics table row {0, name_ptr, stat_code, 0}.
+            if current_sym_name == "statTbl"
+                && off.is_multiple_of(4)
+                && off + 16 <= len
+                && !has_label_inside(off, 16, ctx, &sym_map)
+            {
+                let d: [u32; 4] = read_dwords(content, off);
+                if d[0] == 0 && ctx.fw.contains_va(d[1]) && d[2] != 0 && d[3] == 0 {
+                    let name = sym_map
+                        .name_for(d[1])
+                        .unwrap_or_else(|| format!("{:#010x}", d[1]));
+                    writeln!(out, "\tSTAT_ENTRY\t{}, {:#010x}", name, d[2]).unwrap();
+                    off += 16;
+                    // The table has no terminator row; mark its end where a symbol follows.
+                    if ctx.symbols.contains_key(&ctx.fw.offset_to_va(off)) {
+                        writeln!(out, "\t; end of statTbl").unwrap();
+                    }
+                    continue;
+                }
+            }
+
+            // MBM_ENTRY: 6-dword MBM parameter row {id, enabled, type, value, 0, 0}.
+            // has_label_inside guard gives partial coverage; db-split entries fall back to raw dd/db.
+            if (current_sym_name == "mbm_table" || current_sym_name == "blank_table")
+                && off.is_multiple_of(4)
+                && off + 24 <= len
+                && !has_label_inside(off, 24, ctx, &sym_map)
+            {
+                let d: [u32; 6] = read_dwords(content, off);
+                if d[0] < 0x10000 {
+                    writeln!(
+                        out,
+                        "\tMBM_ENTRY\t{:#010x}, {:#010x}, {:#010x}, {:#010x}, {:#010x}, {:#010x}",
+                        d[0], d[1], d[2], d[3], d[4], d[5]
+                    )
+                    .unwrap();
+                    off += 24;
+                    continue;
+                }
+            }
+
             // Alignment NOP patterns in data regions (gap-filling didn't reach these).
             {
                 // NOP1 run: 0x90 × N. Compress to `times N nop` when N > 1.
@@ -1013,6 +1094,20 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 {
                     writeln!(out, "\tCMD_SENTINEL").unwrap();
                     off += 24;
+                    continue;
+                }
+            }
+
+            // DIAG_SENTINEL: 5 zero dwords terminating a DIAG_ENTRY table.
+            if last_was_diag_entry {
+                last_was_diag_entry = false;
+                if off.is_multiple_of(4)
+                    && off + 20 <= len
+                    && content[off..off + 20].iter().all(|&b| b == 0)
+                    && !has_named_label_inside(off, 20, ctx)
+                {
+                    writeln!(out, "\tDIAG_SENTINEL").unwrap();
+                    off += 20;
                     continue;
                 }
             }
