@@ -349,6 +349,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     // Tracks the raw VxWorks symbol name of the most recently emitted global label.
     // Used to gate VC_ENTRY emission to vc_table_* regions.
     let mut current_sym_name = String::new();
+    let mut current_sym_start_va = 0u32;
     // True only when the current vc_table_* symbol contains a 0xffffffff×4 sentinel row.
     // Prevents uniform-value padding blocks from being misidentified as VC_ENTRY rows.
     let mut current_sym_has_vc_sentinel = false;
@@ -366,6 +367,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             let raw_name = ctx.annotations.function_name(va, &sym.name);
             let name = sanitize_sym(raw_name);
             current_sym_name = sym.name.clone();
+            current_sym_start_va = va;
             // Scan the symbol extent for a 0xffffffff×4 sentinel to validate vc_table_* regions.
             current_sym_has_vc_sentinel = if current_sym_name.starts_with("vc_table") {
                 let sym_start_off = off;
@@ -772,13 +774,22 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
             // PPP_ENTRY: 6-dword struct protent row {protocol_id, init, input, protrej, printpkt, name_ptr}.
             // d[0] → protocol_id (0 < x < 0x10000); d[1..4] → named TEXT handlers; d[5] → name string VA.
-            if off % 4 == 0 && off + 24 <= len && !has_label_inside(off, 24, ctx, &sym_map) {
+            if off.is_multiple_of(4) && off + 24 <= len && !has_named_label_inside(off, 24, ctx) {
                 let d: [u32; 6] = read_dwords(content, off);
                 let is_ppp_entry = d[0] > 0
                     && d[0] < 0x10000
                     && (1..5).all(|i| ctx.symbols.contains_key(&d[i]))
                     && ctx.fw.contains_va(d[5]);
                 if is_ppp_entry {
+                    let base_va = ctx.fw.offset_to_va(off);
+                    emit_inner_label_equs(
+                        &mut out,
+                        &sym_map,
+                        base_va,
+                        24,
+                        &current_sym_name,
+                        current_sym_start_va,
+                    );
                     let name = sym_map
                         .name_for(d[5])
                         .unwrap_or_else(|| format!("{:#010x}", d[5]));
@@ -926,14 +937,23 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
             // PMUS_ENTRY: 3-dword pmus command table row {command_code, handler, reserved}.
             // Only emit within pmuscmdtbl: d[0] is a large command code, d[1] is a named handler,
-            // d[2] is reserved (0).
+            // d[2] is reserved (0). Interior auto-labels in d[0] (split db bytes) use equ offsets.
             if current_sym_name == "pmuscmdtbl"
                 && off.is_multiple_of(4)
                 && off + 12 <= len
-                && !has_label_inside(off, 12, ctx, &sym_map)
+                && !has_named_label_inside(off, 12, ctx)
             {
                 let d: [u32; 3] = read_dwords(content, off);
                 if d[0] > 0x10000 && ctx.symbols.contains_key(&d[1]) && d[2] == 0 {
+                    let base_va = ctx.fw.offset_to_va(off);
+                    emit_inner_label_equs(
+                        &mut out,
+                        &sym_map,
+                        base_va,
+                        12,
+                        &current_sym_name,
+                        current_sym_start_va,
+                    );
                     let handler = sym_map
                         .name_for(d[1])
                         .unwrap_or_else(|| format!("{:#010x}", d[1]));
@@ -947,10 +967,21 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             if current_sym_name == "diagtbl"
                 && off.is_multiple_of(4)
                 && off + 20 <= len
-                && !has_label_inside(off, 20, ctx, &sym_map)
+                && !has_named_label_inside(off, 20, ctx)
             {
                 let d: [u32; 5] = read_dwords(content, off);
                 if ctx.fw.contains_va(d[2]) && d[0] < 0x10000 && d[1] < 0x10000 && d[4] <= 1 {
+                    // Interior auto-labels (e.g. code that reads individual fields) can't be
+                    // emitted as position markers inside the macro; define them as equ offsets.
+                    let base_va = ctx.fw.offset_to_va(off);
+                    emit_inner_label_equs(
+                        &mut out,
+                        &sym_map,
+                        base_va,
+                        20,
+                        &current_sym_name,
+                        current_sym_start_va,
+                    );
                     let func = sym_map
                         .name_for(d[2])
                         .unwrap_or_else(|| format!("{:#010x}", d[2]));
@@ -970,10 +1001,19 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             if current_sym_name == "statTbl"
                 && off.is_multiple_of(4)
                 && off + 16 <= len
-                && !has_label_inside(off, 16, ctx, &sym_map)
+                && !has_named_label_inside(off, 16, ctx)
             {
                 let d: [u32; 4] = read_dwords(content, off);
                 if d[0] == 0 && ctx.fw.contains_va(d[1]) && d[2] != 0 && d[3] == 0 {
+                    let base_va = ctx.fw.offset_to_va(off);
+                    emit_inner_label_equs(
+                        &mut out,
+                        &sym_map,
+                        base_va,
+                        16,
+                        &current_sym_name,
+                        current_sym_start_va,
+                    );
                     let name = sym_map
                         .name_for(d[1])
                         .unwrap_or_else(|| format!("{:#010x}", d[1]));
@@ -987,15 +1027,23 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 }
             }
 
-            // MBM_ENTRY: 6-dword MBM parameter row {id, enabled, type, value, 0, 0}.
-            // has_label_inside guard gives partial coverage; db-split entries fall back to raw dd/db.
+            // MBM_ENTRY: 6-dword MBM parameter row {id, enabled, type, value, d4, d5}.
             if (current_sym_name == "mbm_table" || current_sym_name == "blank_table")
                 && off.is_multiple_of(4)
                 && off + 24 <= len
-                && !has_label_inside(off, 24, ctx, &sym_map)
+                && !has_named_label_inside(off, 24, ctx)
             {
                 let d: [u32; 6] = read_dwords(content, off);
                 if d[0] < 0x10000 {
+                    let base_va = ctx.fw.offset_to_va(off);
+                    emit_inner_label_equs(
+                        &mut out,
+                        &sym_map,
+                        base_va,
+                        24,
+                        &current_sym_name,
+                        current_sym_start_va,
+                    );
                     writeln!(
                         out,
                         "\tMBM_ENTRY\t{:#010x}, {:#010x}, {:#010x}, {:#010x}, {:#010x}, {:#010x}",
@@ -1010,53 +1058,40 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // Alignment NOP patterns in data regions (gap-filling didn't reach these).
             {
                 // NOP1 run: 0x90 × N. Compress to `times N nop` when N > 1.
-                // At 4-byte-aligned positions where the full word is a valid
-                // firmware VA, skip the NOP emitter; the 0x90 is the low byte
-                // of a data pointer, not a padding NOP. Let the dd emitter run.
-                if content[off] == 0x90 {
-                    // Defer to the dd emitter when the 0x90 is a data byte, not a
-                    // padding NOP: either it's the low byte of a firmware VA pointer,
-                    // or the dword is otherwise acceptable to the dd emitter (aligned,
-                    // no label inside, no interior NOP that reaches the boundary).
-                    let defer_to_dd = off % 4 == 0 && off + 4 <= len && {
-                        let w = read_u32_le(content, off);
-                        ctx.fw.contains_va(w)
-                            || (!has_label_inside(off, 4, ctx, &sym_map)
-                                && !(1usize..4).any(|k| {
-                                    let sl = &content[off + k..len.min(off + k + 7)];
-                                    let nl = padding_nop_len(sl);
-                                    nl > 0
-                                        && k + nl >= 4
-                                        && !has_label_inside(off + k, nl, ctx, &sym_map)
-                                }))
-                    };
-                    if !defer_to_dd {
-                        let mut z = 1usize;
-                        loop {
-                            let next = off + z;
-                            if next >= len || content[next] != 0x90 {
-                                break;
-                            }
-                            if insn_map.contains_key(&next) {
-                                break;
-                            }
-                            let nva = ctx.fw.offset_to_va(next);
-                            if sym_map.is_known_va(nva) {
-                                break;
-                            }
-                            if symtab_by_off.contains_key(&next) {
-                                break;
-                            }
-                            z += 1;
+                // Skip when the 0x90 is a data byte rather than a padding NOP:
+                // the low byte of a firmware VA pointer, or the start of a
+                // dword the dd emitter accepts.
+                if content[off] == 0x90
+                    && !(off.is_multiple_of(4)
+                        && off + 4 <= len
+                        && ctx.fw.contains_va(read_u32_le(content, off)))
+                    && !dword_fits_dd(off, ctx, &sym_map)
+                {
+                    let mut z = 1usize;
+                    loop {
+                        let next = off + z;
+                        if next >= len || content[next] != 0x90 {
+                            break;
                         }
-                        if z == 1 {
-                            writeln!(out, "\tnop").unwrap();
-                        } else {
-                            writeln!(out, "\ttimes {z} nop").unwrap();
+                        if insn_map.contains_key(&next) {
+                            break;
                         }
-                        off += z;
-                        continue;
+                        let nva = ctx.fw.offset_to_va(next);
+                        if sym_map.is_known_va(nva) {
+                            break;
+                        }
+                        if symtab_by_off.contains_key(&next) {
+                            break;
+                        }
+                        z += 1;
                     }
+                    if z == 1 {
+                        writeln!(out, "\tnop").unwrap();
+                    } else {
+                        writeln!(out, "\ttimes {z} nop").unwrap();
+                    }
+                    off += z;
+                    continue;
                 }
                 // LEA ESI alignment NOPs: emit via NOPn macro. padding_nop_len also
                 // matches 0x90 and jmp-over-NOP runs, which stay as they are.
@@ -1221,23 +1256,8 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 }
             }
 
-            // Data: emit as .long if 4-byte aligned, 4 bytes available,
-            // and no symbol/label boundary falls inside the 4-byte group.
-            if off % 4 == 0 && off + 4 <= len && !has_label_inside(off, 4, ctx, &sym_map) && {
-                let word = read_u32_le(content, off);
-                // Always emit pointer-valued dwords even if a byte is 0x90/0x8d.
-                // For non-pointer dwords, reject only when a NOP at interior
-                // position k extends to/past the dword boundary (k + nl >= 4);
-                // that NOP will be handled by the next iteration (e.g. NOP_JMP).
-                // A lone 0x90 at k=1 or k=2 that doesn't reach the boundary is
-                // just a data byte and belongs inside the dd.
-                ctx.fw.contains_va(word)
-                    || !(1usize..4).any(|k| {
-                        let sl = &content[off + k..len.min(off + k + 7)];
-                        let nl = padding_nop_len(sl);
-                        nl > 0 && k + nl >= 4 && !has_label_inside(off + k, nl, ctx, &sym_map)
-                    })
-            } {
+            // Data: emit as dd if the dword qualifies.
+            if dword_fits_dd(off, ctx, &sym_map) {
                 let word = read_u32_le(content, off);
                 writeln!(out, "{}", format_data_word(va, word, &sym_map)).unwrap();
                 off += 4;
@@ -1340,6 +1360,45 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     }
 
     refs
+}
+
+/// Define each auto-label that falls inside a `size`-byte macro row starting
+/// at `base_va`, relative to the enclosing symbol. Call just before emitting
+/// the row.
+fn emit_inner_label_equs(
+    out: &mut String,
+    sym_map: &SymbolMap,
+    base_va: u32,
+    size: u32,
+    sym_name: &str,
+    sym_start_va: u32,
+) {
+    for inner_va in base_va + 1..base_va + size {
+        if sym_map.auto_labels.contains(&inner_va) {
+            let label = label_for_va(inner_va);
+            writeln!(out, "{label} equ {sym_name} + {}", inner_va - sym_start_va).unwrap();
+        }
+    }
+}
+
+/// True if the dword at `off` can be emitted as one `dd`: 4-byte aligned, 4
+/// bytes available, and no symbol/label boundary inside. A pointer-valued
+/// dword qualifies even if a byte is 0x90/0x8d. Other dwords are
+/// rejected only when a NOP at interior position k extends to/past the dword
+/// boundary (k + nl >= 4); that NOP is handled by the next iteration (e.g.
+/// NOP_JMP). A lone 0x90 at k=1 or k=2 that does not reach the boundary is
+/// just a data byte and belongs inside the dd.
+fn dword_fits_dd(off: usize, ctx: &OutputContext, sym_map: &SymbolMap) -> bool {
+    let content = &ctx.fw.content;
+    let len = content.len();
+    if !off.is_multiple_of(4) || off + 4 > len || has_label_inside(off, 4, ctx, sym_map) {
+        return false;
+    }
+    ctx.fw.contains_va(read_u32_le(content, off))
+        || !(1usize..4).any(|k| {
+            let nl = padding_nop_len(&content[off + k..]);
+            nl > 0 && k + nl >= 4 && !has_label_inside(off + k, nl, ctx, sym_map)
+        })
 }
 
 fn emit_byte(b: u8, out: &mut String) {
