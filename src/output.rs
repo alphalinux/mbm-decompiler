@@ -252,6 +252,11 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out, "\tdd\t%1, %2, %3, %4").unwrap();
     writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
+    // EMU387_SENTINEL: 4-dword null terminator at the end of the emu387 dispatch table.
+    writeln!(out, "%macro EMU387_SENTINEL 0").unwrap();
+    writeln!(out, "\tdd\t0, 0, 0, 0").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
     // CTYPE_ENTRY: one row of the __ctype parameter-type dispatch table {descriptor, type_id, proc}.
     writeln!(out, "%macro CTYPE_ENTRY 3").unwrap();
     writeln!(out, "\tdd\t%1, %2, %3").unwrap();
@@ -375,6 +380,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     let mut in_float_run = false;
     let mut last_was_cmd_row = false;
     let mut last_was_diag_entry = false;
+    let mut last_was_emu387_entry = false;
     let mut last_was_fru_entry = false;
 
     while off < len {
@@ -758,6 +764,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         d[1], d[2], d[3]
                     )
                     .unwrap();
+                    last_was_emu387_entry = true;
                     off += 16;
                     continue;
                 }
@@ -1241,6 +1248,20 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 {
                     writeln!(out, "\tCMD_SENTINEL").unwrap();
                     off += 24;
+                    continue;
+                }
+            }
+
+            // EMU387_SENTINEL: 4 zero dwords terminating the emu387 dispatch table.
+            if last_was_emu387_entry {
+                last_was_emu387_entry = false;
+                if off.is_multiple_of(4)
+                    && off + 16 <= len
+                    && content[off..off + 16].iter().all(|&b| b == 0)
+                    && !has_named_label_inside(off, 16, ctx)
+                {
+                    writeln!(out, "\tEMU387_SENTINEL").unwrap();
+                    off += 16;
                     continue;
                 }
             }
