@@ -677,12 +677,29 @@ pub fn get_branch_target(insn: &Instruction) -> Option<u32> {
     }
 }
 
+/// True for `xor/and/or` with a register destination. These use immediates
+/// as bit masks, never as firmware pointers; auto-labeling their immediate
+/// would create spurious labels for coincidental VA-range constants (e.g.
+/// EFLAGS bit-mask 0x00200000 used in CPUID detection). `xor/and/or [mem],
+/// imm` is not matched: those update global variables whose displacement may
+/// need a label.
+pub fn is_bitop_reg_imm(insn: &Instruction) -> bool {
+    matches!(
+        insn.mnemonic(),
+        Mnemonic::Xor | Mnemonic::And | Mnemonic::Or
+    ) && insn.op0_kind() == OpKind::Register
+}
+
 /// Returns the value of any IMM operand whose value is in the firmware range.
 /// Branch instructions are excluded (their target is handled by get_branch_target).
 pub fn find_va_immediate(insn: &Instruction, is_firmware_va: impl Fn(u32) -> bool) -> Option<u32> {
-    if insn.mnemonic() == Mnemonic::Call
-        || insn.mnemonic() == Mnemonic::Jmp
-        || is_conditional_branch(insn)
+    // Branches/calls are handled by get_branch_target, not here. Comparison
+    // and test instructions use immediates as numeric values.
+    if is_conditional_branch(insn)
+        || matches!(
+            insn.mnemonic(),
+            Mnemonic::Call | Mnemonic::Jmp | Mnemonic::Cmp | Mnemonic::Test
+        )
     {
         return None;
     }

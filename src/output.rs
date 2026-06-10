@@ -15,8 +15,8 @@ use crate::format::{
 };
 use crate::vxworks::{SYM_TYPE_BSS, SmvEntry, Symbol, SymtabEntry};
 use crate::x86::{
-    decode_insn_bits, find_absolute_mem_ref, find_va_immediate, get_branch_target, is_call,
-    is_conditional_branch, nasm_re_encodes_identically,
+    decode_insn_bits, find_absolute_mem_ref, find_va_immediate, get_branch_target,
+    is_bitop_reg_imm, is_call, is_conditional_branch, nasm_re_encodes_identically,
 };
 
 pub struct OutputContext<'a> {
@@ -1477,9 +1477,11 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
                 refs.insert(t);
             }
         }
-        if let Some(imm) = find_va_immediate(&insn, |v| ctx.fw.contains_va(v)) {
-            if auto.contains(&imm) {
-                refs.insert(imm);
+        if !is_bitop_reg_imm(&insn) {
+            if let Some(imm) = find_va_immediate(&insn, |v| ctx.fw.contains_va(v)) {
+                if auto.contains(&imm) {
+                    refs.insert(imm);
+                }
             }
         }
         if let Some(mem) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v)) {
@@ -1615,12 +1617,58 @@ fn has_label_inside(off: usize, len: usize, ctx: &OutputContext, sym_map: &Symbo
     false
 }
 
+/// True if `b` is a printable ASCII byte suitable for C-string content.
+fn is_str_byte(b: u8) -> bool {
+    matches!(b, 0x09 | 0x0a | 0x0d | 0x20..=0x7e)
+}
+
+/// Build a byte-indexed bitmap: `true` for every byte belonging to any
+/// instruction (start or interior) in `ctx.code_offsets`.
+fn build_is_code_bitmap(ctx: &OutputContext) -> Vec<bool> {
+    let content = &ctx.fw.content;
+    let len = content.len();
+    let mut is_code = vec![false; len];
+    for &off in ctx.code_offsets {
+        if off >= len {
+            continue;
+        }
+        let bits = if ctx.bit16_code_offsets.contains(&off) {
+            16
+        } else {
+            32
+        };
+        let insn = decode_insn_bits(&content[off..], ctx.fw.offset_to_va(off), bits);
+        if insn.is_invalid() || insn.len() == 0 {
+            continue;
+        }
+        is_code[off..off + insn.len()].fill(true);
+    }
+    is_code
+}
+
+/// True if the firmware content offset `t_off` falls inside a C-string.
+///
+/// Requires two consecutive "string-like" context bytes before the target:
+///   (a) byte at t_off-1 is printable ASCII and not a code byte
+///   (b) byte at t_off-2 is also printable ASCII, OR is a NUL terminator
+///
+/// Two-byte requirement blocks instruction encodings where only one byte
+/// happens to be printable (e.g. NOP2 `8d 36`: t_off-2=0x8d is not printable).
+fn target_is_string_interior(content: &[u8], is_code: &[bool], t_off: usize) -> bool {
+    t_off >= 2
+        && !is_code[t_off - 1]
+        && is_str_byte(content[t_off - 1])
+        && (is_str_byte(content[t_off - 2]) || content[t_off - 2] == 0x00)
+}
+
 /// Walk all code offsets, disassemble, and collect firmware VAs that need
 /// auto-generated labels:
 /// - direct branch/call targets
 /// - firmware VA immediates in non-branch instructions (push, mov, cmp, etc.)
 /// - firmware VA memory references [abs32]
 fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u32> {
+    let content = &ctx.fw.content;
+    let is_code = build_is_code_bitmap(ctx);
     let mut targets = HashSet::new();
 
     for &off in ctx.code_offsets {
@@ -1652,14 +1700,34 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
             }
         } else {
             // Non-branch: label any firmware VA used as an immediate or memory ref.
-            if let Some(target) = find_va_immediate(&insn, |v| ctx.fw.contains_va(v)) {
-                if !sym_map.is_known_va(target) {
-                    targets.insert(target);
+            // xor/and/or reg,imm32 use immediates as bit-masks, never as pointers.
+            // All other instructions (including mov reg,imm32) use the string-interior
+            // filter below to suppress numeric constants that coincidentally fall in
+            // the firmware VA range (e.g. arithmetic operands inside string data).
+            if !is_bitop_reg_imm(&insn) {
+                if let Some(target) = find_va_immediate(&insn, |v| ctx.fw.contains_va(v)) {
+                    if !sym_map.is_known_va(target) {
+                        let is_str_int = ctx
+                            .fw
+                            .va_to_offset(target)
+                            .map(|t_off| target_is_string_interior(content, &is_code, t_off))
+                            .unwrap_or(false);
+                        if !is_str_int {
+                            targets.insert(target);
+                        }
+                    }
                 }
             }
             if let Some(target) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v)) {
                 if !sym_map.is_known_va(target) {
-                    targets.insert(target);
+                    let is_str_int = ctx
+                        .fw
+                        .va_to_offset(target)
+                        .map(|t_off| target_is_string_interior(content, &is_code, t_off))
+                        .unwrap_or(false);
+                    if !is_str_int {
+                        targets.insert(target);
+                    }
                 }
             }
         }
@@ -1684,31 +1752,23 @@ fn collect_data_pointer_targets(
     // steps, so without this a 4-byte window starting at an interior byte of a
     // multi-byte instruction would be read as a data pointer, producing spurious
     // auto-labels for coincidental VA-shaped values inside instruction encodings.
-    let mut is_code = vec![false; len];
-    for &off in ctx.code_offsets {
-        if off >= len {
-            continue;
-        }
-        let bits = if ctx.bit16_code_offsets.contains(&off) {
-            16
-        } else {
-            32
-        };
-        let insn = decode_insn_bits(&content[off..], ctx.fw.offset_to_va(off), bits);
-        if insn.is_invalid() || insn.len() == 0 {
-            continue;
-        }
-        is_code[off..off + insn.len()].fill(true);
-    }
+    let is_code = build_is_code_bitmap(ctx);
 
     let mut off = 0;
     while off + 4 <= len {
         if !(off..off + 4).any(|b| is_code[b]) {
             let word = read_u32_le(content, off);
             if ctx.fw.contains_va(word) {
-                // Treat as a firmware pointer; do not apply cstring heuristic.
-                // Pointer bytes can coincidentally be printable ASCII.
-                if !sym_map.is_known_va(word) && !targets.contains(&word) {
+                // Also suppress if the source bytes are inside a string literal
+                // (e.g. "%8s  \0" contains bytes 73 20 20 00 = VA 0x00202073).
+                let src_in_string = target_is_string_interior(content, &is_code, off);
+                let is_string_interior = src_in_string
+                    || ctx
+                        .fw
+                        .va_to_offset(word)
+                        .map(|t_off| target_is_string_interior(content, &is_code, t_off))
+                        .unwrap_or(false);
+                if !is_string_interior && !sym_map.is_known_va(word) && !targets.contains(&word) {
                     targets.insert(word);
                 }
             } else {
