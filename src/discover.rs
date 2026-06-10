@@ -14,7 +14,7 @@ use crate::x86::{
     is_conditional_branch,
 };
 
-/// Upper bound on the entries scanned in one indirect jump table.
+/// Upper bound on the entries scanned in one indirect jump or call table.
 /// The largest table in the MBM image has 257 entries (0x251204); the bound
 /// only stops a runaway scan through an array of VAs that is not a table.
 const MAX_TABLE_ENTRIES: usize = 1024;
@@ -23,7 +23,7 @@ const MAX_TABLE_ENTRIES: usize = 1024;
 /// the set of content offsets that contain (the first byte of) a discovered
 /// instruction.
 ///
-/// `text_end_va` is the end of `.text`: indirect jump table entries
+/// `text_end_va` is the end of `.text`: indirect jump and call table entries
 /// pointing at or beyond it end the table scan.
 pub fn discover_code(
     fw: &Firmware,
@@ -69,8 +69,11 @@ pub fn discover_code(
                         queue.push_back(target);
                     }
                 }
-                // Indirect switch: jmp dword [reg*4+table_va]: scan table entries.
-                if bits == 32 && insn.mnemonic() == iced_x86::Mnemonic::Jmp {
+                // Indirect dispatch through a dword pointer table:
+                //   jmp  dword [reg*4 + table_va]   (switch)
+                //   call dword [reg*4 + table_va]   (handler/vtable)
+                // Scan the table entries as code entry points.
+                if bits == 32 && (insn.mnemonic() == iced_x86::Mnemonic::Jmp || is_call(&insn)) {
                     if let Some(table_va) = jump_table_base(&insn) {
                         if let Some(tbl_off) = fw.va_to_offset(table_va) {
                             let targets = fw.content[tbl_off..]
@@ -427,8 +430,8 @@ pub fn discover_uncovered_code(
     entries
 }
 
-/// If `insn` is an indirect `jmp dword [reg*4 + disp32]` (scale-4 SIB, no base
-/// register), return the table base VA so the caller can scan the dword array.
+/// If operand 0 of `insn` is `[reg*4 + disp32]` with no base register, as in
+/// an indirect jump or call through a table, return disp32: the table base VA.
 fn jump_table_base(insn: &iced_x86::Instruction) -> Option<u32> {
     use iced_x86::{OpKind, Register};
     let disp = insn.memory_displacement64() as u32;
