@@ -690,12 +690,21 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             let min_str_len = if va_is_labeled { 2 } else { 4 };
             if !looks_like_ptr {
                 if let Some(str_total_len) = scan_cstring_min(content, off, min_str_len) {
-                    if off + str_total_len <= len
-                        && !has_label_inside(off, str_total_len, ctx, &sym_map)
-                    {
-                        let s = escape_for_nasm(&content[off..off + str_total_len - 1]);
-                        writeln!(out, "\tdb\t{s}, 0").unwrap();
-                        off += str_total_len;
+                    if off + str_total_len <= len {
+                        // Find first interior label that should split this string.
+                        let base_va = ctx.fw.offset_to_va(off);
+                        let split =
+                            (1..str_total_len as u32).find(|&k| sym_map.is_known_va(base_va + k));
+                        if let Some(k) = split {
+                            // Emit bytes up to the split label without a NUL terminator.
+                            let s = escape_for_nasm(&content[off..off + k as usize]);
+                            writeln!(out, "\tdb\t{s}").unwrap();
+                            off += k as usize;
+                        } else {
+                            let s = escape_for_nasm(&content[off..off + str_total_len - 1]);
+                            writeln!(out, "\tdb\t{s}, 0").unwrap();
+                            off += str_total_len;
+                        }
                         continue;
                     }
                 }
