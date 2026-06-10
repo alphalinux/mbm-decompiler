@@ -14,12 +14,21 @@ use crate::x86::{
     is_conditional_branch,
 };
 
+/// Upper bound on the entries scanned in one indirect jump table.
+/// The largest table in the MBM image has 257 entries (0x251204); the bound
+/// only stops a runaway scan through an array of VAs that is not a table.
+const MAX_TABLE_ENTRIES: usize = 1024;
+
 /// Run control-flow discovery, decoding in `bits` (16 or 32) mode. Returns
 /// the set of content offsets that contain (the first byte of) a discovered
 /// instruction.
+///
+/// `text_end_va` is the end of `.text`: indirect jump table entries
+/// pointing at or beyond it end the table scan.
 pub fn discover_code(
     fw: &Firmware,
     entry_vas: impl IntoIterator<Item = u32>,
+    text_end_va: u32,
     bits: u32,
 ) -> BTreeSet<usize> {
     let mut code_offsets: BTreeSet<usize> = BTreeSet::new();
@@ -58,6 +67,23 @@ pub fn discover_code(
                 if let Some(target) = get_branch_target(&insn) {
                     if fw.contains_va(target) && !visited.contains(&target) {
                         queue.push_back(target);
+                    }
+                }
+                // Indirect switch: jmp dword [reg*4+table_va]: scan table entries.
+                if bits == 32 && insn.mnemonic() == iced_x86::Mnemonic::Jmp {
+                    if let Some(table_va) = jump_table_base(&insn) {
+                        if let Some(tbl_off) = fw.va_to_offset(table_va) {
+                            let targets = fw.content[tbl_off..]
+                                .chunks_exact(4)
+                                .take(MAX_TABLE_ENTRIES)
+                                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                                .take_while(|&t| fw.contains_va(t) && t < text_end_va);
+                            for target in targets {
+                                if !visited.contains(&target) {
+                                    queue.push_back(target);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -358,6 +384,19 @@ pub fn discover_uncovered_code(
     }
 
     entries
+}
+
+/// If `insn` is an indirect `jmp dword [reg*4 + disp32]` (scale-4 SIB, no base
+/// register), return the table base VA so the caller can scan the dword array.
+fn jump_table_base(insn: &iced_x86::Instruction) -> Option<u32> {
+    use iced_x86::{OpKind, Register};
+    let disp = insn.memory_displacement64() as u32;
+    (insn.op0_kind() == OpKind::Memory
+        && insn.memory_base() == Register::None
+        && insn.memory_index() != Register::None
+        && insn.memory_index_scale() == 4
+        && disp != 0)
+        .then_some(disp)
 }
 
 /// For every content offset in `code_offsets`, disassemble and record the

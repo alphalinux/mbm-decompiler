@@ -18,6 +18,7 @@ use crate::firmware::Firmware;
 /// 0x09 = BSS (uninitialized variable); bit 0 marks a global symbol.
 pub type SymType = u8;
 pub const SYM_TYPE_TEXT: SymType = 0x05;
+pub const SYM_TYPE_DATA: SymType = 0x07;
 pub const SYM_TYPE_BSS: SymType = 0x09;
 
 #[derive(Debug, Clone)]

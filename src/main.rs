@@ -63,11 +63,18 @@ fn main() -> Result<()> {
         .filter(|(_, s)| s.sym_type == vxworks::SYM_TYPE_TEXT)
         .filter(|(_, s)| !s.name.starts_with("_vt$"))
         .map(|(&va, _)| va);
-    let mut code_offsets = discover::discover_code(&fw, entry_points, 32);
+    // `.text` ends where the first initialized-data symbol begins.
+    let text_end_va = symbols
+        .iter()
+        .filter(|(va, s)| s.sym_type == vxworks::SYM_TYPE_DATA && fw.contains_va(**va))
+        .map(|(&va, _)| va)
+        .min()
+        .unwrap_or_else(|| fw.offset_to_va(fw.content.len()));
+    let mut code_offsets = discover::discover_code(&fw, entry_points, text_end_va, 32);
 
     // Discover 16-bit code offsets from annotated entry points.
     let bit16_entry_points = annotations.bit16_entries.iter().copied();
-    let bit16_code_offsets = discover::discover_code(&fw, bit16_entry_points, 16);
+    let bit16_code_offsets = discover::discover_code(&fw, bit16_entry_points, text_end_va, 16);
     println!("16-bit code offsets: {}", bit16_code_offsets.len());
     code_offsets.extend(&bit16_code_offsets);
 
@@ -280,7 +287,8 @@ fn main() -> Result<()> {
     // The scan is linear; BFS reaches the shared epilogues it jumps to.
     code_offsets.extend(discover::discover_code(
         &fw,
-        uncovered_entries.into_iter(),
+        uncovered_entries,
+        text_end_va,
         32,
     ));
 
