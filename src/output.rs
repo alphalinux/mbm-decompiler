@@ -1611,6 +1611,36 @@ fn has_label_inside(off: usize, len: usize, ctx: &OutputContext, sym_map: &Symbo
     false
 }
 
+/// Set of code-offset starts that begin *inside* an earlier instruction's byte
+/// span: overlapping decodes produced when BFS followed a bogus branch into
+/// instruction interior (e.g. a `jecxz` decoded at the `0xe3` byte inside a
+/// `jmp rel32`). The emitter tiles each code run from its earliest start and
+/// skips interior bytes, so these shadowed starts are never emitted; any branch
+/// target or auto-label derived from them is bogus and would split a real
+/// instruction into `db` bytes. Computed by greedy left-to-right tiling, which
+/// matches the emitter's own walk within a code run.
+fn shadowed_code_starts(ctx: &OutputContext) -> HashSet<usize> {
+    let len = ctx.fw.content.len();
+    let mut shadow = HashSet::new();
+    let mut end = 0usize;
+    for &off in ctx.code_offsets {
+        if off >= len {
+            continue;
+        }
+        if off < end {
+            shadow.insert(off);
+            continue;
+        }
+        let bits = bits_for(off, ctx.bit16_code_offsets);
+        let insn = decode_insn_bits(&ctx.fw.content[off..], ctx.fw.offset_to_va(off), bits);
+        if insn.is_invalid() || insn.len() == 0 {
+            continue;
+        }
+        end = off + insn.len();
+    }
+    shadow
+}
+
 /// Build a byte-indexed bitmap: `true` for every byte belonging to any
 /// instruction (start or interior) in `ctx.code_offsets`.
 fn build_is_code_bitmap(ctx: &OutputContext) -> Vec<bool> {
@@ -1711,10 +1741,16 @@ fn target_is_insn_interior(
 fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u32> {
     let content = &ctx.fw.content;
     let is_code = build_is_code_bitmap(ctx);
+    let shadowed = shadowed_code_starts(ctx);
     let mut targets = HashSet::new();
 
     for &off in ctx.code_offsets {
         if off >= ctx.fw.content.len() {
+            continue;
+        }
+        // Skip overlapping/shadowed starts: the emitter never emits them, so
+        // their branch/immediate operands must not create labels.
+        if shadowed.contains(&off) {
             continue;
         }
         let va = ctx.fw.offset_to_va(off);
