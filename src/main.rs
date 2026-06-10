@@ -60,8 +60,9 @@ fn main() -> Result<()> {
     // BFS to disassemble data regions, corrupting instruction boundaries.
     let entry_points = symbols
         .iter()
-        .filter(|(_, s)| s.sym_type == vxworks::SYM_TYPE_TEXT)
-        .filter(|(_, s)| !s.name.starts_with("_vt$"))
+        .filter(|(_, s)| {
+            s.sym_type == vxworks::SYM_TYPE_TEXT && !vxworks::is_text_data_symbol(&s.name)
+        })
         .filter(|(va, _)| {
             fw.va_to_offset(**va)
                 .is_some_and(|off| !discover::text_symbol_looks_like_data(&fw, off))
@@ -290,16 +291,15 @@ fn main() -> Result<()> {
             off += 4;
         }
     }
-    // Protect non-TEXT data symbol regions.
-    // Bytes belonging to initialized data symbols (e.g. lexStateTable) can
-    // contain byte sequences that decode as 8+ valid x86 instructions ending
-    // at a block terminator, causing discover_uncovered_code to misclassify
-    // them as unreachable code. Protect each non-TEXT symbol's region
-    // [sym_va, next_sym_va) so those bytes are never classified as code.
+    // Protect non-TEXT data symbol regions, _vt$* vtable regions, and C++
+    // static data members (_ClassName$memberName). All of these have bytes
+    // that decode as 8+ valid x86 instructions but are not real code.
+    // Protect each such symbol's region [sym_va, next_sym_va).
     {
         let sym_vas: Vec<u32> = symbols.keys().copied().collect();
         for (i, &va) in sym_vas.iter().enumerate() {
-            if symbols[&va].sym_type == vxworks::SYM_TYPE_TEXT {
+            let sym = &symbols[&va];
+            if sym.sym_type == vxworks::SYM_TYPE_TEXT && !vxworks::is_text_data_symbol(&sym.name) {
                 continue;
             }
             let Some(start_off) = fw.va_to_offset(va) else {

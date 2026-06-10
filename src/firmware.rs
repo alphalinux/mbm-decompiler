@@ -72,6 +72,12 @@ impl Firmware {
     }
 }
 
+/// True for the bytes the string heuristics treat as C-string text:
+/// printable ASCII, tab, LF and CR.
+pub fn is_str_byte(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e)
+}
+
 /// Length of the run of bytes starting at `off` that `text` accepts.
 pub fn text_run_len(content: &[u8], off: usize, text: fn(u8) -> bool) -> usize {
     content

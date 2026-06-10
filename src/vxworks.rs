@@ -255,6 +255,14 @@ pub fn parse_symbol_table(
     (symbols, entries, smv_entries, name_va_map, smv_plain_names)
 }
 
+/// True if a TEXT-typed symbol holds data rather than code: a vtable
+/// (`_vt$Class`) or a C++ static data member (`_Class$member`, e.g.
+/// `_7filebuf$openprot`). Destructors (`_$_Class`) and module initializers
+/// (`_GLOBAL_$...`) also contain `$` but are code.
+pub fn is_text_data_symbol(name: &str) -> bool {
+    name.contains('$') && !name.starts_with("_$_") && !name.starts_with("_GLOBAL_$")
+}
+
 fn is_identifier(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;

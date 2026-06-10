@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
-use crate::firmware::Firmware;
+use crate::firmware::{Firmware, cstring_len, is_str_byte};
 use crate::x86::{
     decode_insn, decode_insn_bits, get_branch_target, is_block_terminator, is_call,
     is_conditional_branch,
@@ -102,9 +102,36 @@ pub fn discover_code(
 
 /// True if a TEXT symbol at content offset `off` is data rather than a
 /// function entry: its first byte is an ADD r/m opcode (0x00-0x03), never a
-/// function prologue.
+/// function prologue, or it looks like a C string.
 pub fn text_symbol_looks_like_data(fw: &Firmware, off: usize) -> bool {
-    fw.content[off] <= 0x03
+    fw.content[off] <= 0x03 || looks_like_text_string(fw, off)
+}
+
+/// Returns true if the bytes at `off` look like an in-`.text` C string rather
+/// than code: a run of at least `MIN` printable-ASCII bytes (incl. \t\r\n)
+/// terminated by NUL.
+///
+/// VxWorks stores read-only string literals in the `.text` section with
+/// `SYM_TYPE_TEXT`, so the symbol-type filter alone cannot distinguish them
+/// from functions. Such a symbol used as a code entry point makes the BFS
+/// sweep forward through the string (and any data following it), decoding
+/// printable bytes as bogus instructions. Real functions do not begin with
+/// several printable bytes and a NUL, and a string symbol that were code
+/// would still be found by BFS from whatever `call`s it.
+///
+/// The exception is `push imm32` (0x68, 'h') with an immediate that is a
+/// firmware VA: its high byte is 0x00, so when its other three bytes are
+/// printable it reads as "h", three characters and a NUL.
+fn looks_like_text_string(fw: &Firmware, off: usize) -> bool {
+    const MIN: usize = 3;
+    let content = &fw.content;
+    if content[off] == 0x68 && off + 5 <= content.len() {
+        let imm = u32::from_le_bytes(content[off + 1..off + 5].try_into().unwrap());
+        if fw.contains_va(imm) {
+            return false;
+        }
+    }
+    cstring_len(content, off, MIN, is_str_byte).is_some()
 }
 
 /// Largest N accepted in a jmp-over-NOP (`eb N` + N `0x90`). Padding to a

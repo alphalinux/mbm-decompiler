@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 
 use crate::annotations::Annotations;
 use crate::discover::{build_insn_map, padding_nop_len};
-use crate::firmware::{Firmware, cstring_len};
+use crate::firmware::{Firmware, cstring_len, is_str_byte};
 use crate::format::{
     SymbolMap, escape_for_nasm, format_data_word, format_instruction, label_for_va, sanitize_sym,
 };
@@ -1609,11 +1609,6 @@ fn has_label_inside(off: usize, len: usize, ctx: &OutputContext, sym_map: &Symbo
         }
     }
     false
-}
-
-/// True if `b` is a printable ASCII byte suitable for C-string content.
-fn is_str_byte(b: u8) -> bool {
-    matches!(b, 0x09 | 0x0a | 0x0d | 0x20..=0x7e)
 }
 
 /// Build a byte-indexed bitmap: `true` for every byte belonging to any
