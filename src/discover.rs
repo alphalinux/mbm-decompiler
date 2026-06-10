@@ -353,10 +353,17 @@ pub fn discover_uncovered_code(
     }
 
     let mut entries: Vec<u32> = Vec::new();
+    // 4-byte-aligned offsets within a cleanly-terminated but too-short run.
+    // Starting a new scan from the interior of such a run would decode a
+    // cross-entry sequence that accumulates enough instructions to pass the
+    // MIN_INSNS threshold while covering the real entry's bytes as interior,
+    // which suppresses the correct label and causes ptr-to-interior errors.
+    let mut short_run_interiors: HashSet<usize> = HashSet::new();
     let mut off = 0usize;
 
     while off + 4 <= len {
-        if coverage[off] != 0 || bit16_offsets.contains(&off) {
+        if coverage[off] != 0 || bit16_offsets.contains(&off) || short_run_interiors.contains(&off)
+        {
             off += 4;
             continue;
         }
@@ -373,6 +380,7 @@ pub fn discover_uncovered_code(
         let mut count = 0usize;
         let mut run: Vec<(usize, usize)> = Vec::new();
         let mut consecutive_zero_decodes = 0usize;
+        let mut hit_terminator = false;
 
         let accepted = loop {
             if cur >= len || count >= MAX_INSNS {
@@ -419,6 +427,7 @@ pub fn discover_uncovered_code(
             let term = is_block_terminator(&insn);
             cur += insn.len();
             if term {
+                hit_terminator = true;
                 break count >= MIN_INSNS;
             }
         };
@@ -440,6 +449,16 @@ pub fn discover_uncovered_code(
                         *c = 2;
                     }
                 }
+            }
+            code_offsets.extend(run.iter().map(|&(start, _)| start));
+        } else if hit_terminator && !overlaps_protected {
+            // Short but cleanly-terminated run (e.g. a 3-instruction dispatch
+            // stub): block scans from its interior (see short_run_interiors).
+            let run_end = run.last().map(|&(s, l)| s + l).unwrap_or(off + 4);
+            let mut skip = off + 4;
+            while skip < run_end {
+                short_run_interiors.insert(skip);
+                skip += 4;
             }
         }
         off += 4;
