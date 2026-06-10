@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::annotations::Annotations;
-use crate::discover::{build_insn_map, padding_nop_len};
+use crate::discover::{build_insn_map, jump_table_base, padding_nop_len};
 use crate::firmware::{Firmware, cstring_len, is_str_byte};
 use crate::format::{
     SymbolMap, escape_for_nasm, format_data_word, format_instruction, label_for_va, sanitize_sym,
@@ -1188,6 +1188,24 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 }
             }
 
+            // Misaligned firmware-VA pointer: 4 bytes at the current offset (not
+            // 4-byte aligned) form a labeled VA. This occurs with switch tables
+            // whose base address is not dword-aligned (e.g. `jmp dword [reg*4 +
+            // base]` where base & 3 != 0). collect_data_pointer_targets only
+            // scans dword-aligned offsets, so the entries are missed; however
+            // collect_branch_targets walks the table from its actual base offset
+            // and adds the targets to auto_labels. Emit as `dd L_0x...` so the
+            // label is referenced and the generated code-after-term label survives.
+            if !off.is_multiple_of(4) && off + 4 <= len && !has_label_inside(off, 4, ctx, &sym_map)
+            {
+                let word = read_u32_le(content, off);
+                if sym_map.is_known_va(word) {
+                    writeln!(out, "{}", format_data_word(va, word, &sym_map)).unwrap();
+                    off += 4;
+                    continue;
+                }
+            }
+
             // Alignment NOP patterns in data regions (gap-filling didn't reach these).
             {
                 // NOP1 run: 0x90 × N. Compress to `times N nop` when N > 1.
@@ -1458,8 +1476,9 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 /// output string, as `build_asm_string` + `referenced_auto_labels` would.
 ///
 /// Conservative: scans every code instruction for branch/VA targets and every
-/// 4-byte-aligned non-code word for pointer references. May retain a few extra
-/// labels compared to the full string scan (no false negatives).
+/// 4-byte-aligned non-code word for pointer references. May keep labels the
+/// full string scan would drop. What it misses (interior targets, pointers in
+/// misaligned tables) are code targets that `must_keep` retains.
 pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     let content = &ctx.fw.content;
     let insn_map = build_insn_map(ctx.fw, ctx.code_offsets, ctx.bit16_code_offsets);
@@ -1779,6 +1798,43 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
                     && !sym_map.is_known_va(target)
                 {
                     targets.insert(target);
+                }
+                // For `jmp/call dword [reg*4 + base]` dispatch tables, also label
+                // each entry in the table. The table may be misaligned (base not a
+                // multiple of 4), so collect_data_pointer_targets (4-byte-aligned
+                // scan) misses the entries entirely. Mirror the same scan BFS
+                // performs in discover_code so labels are generated for all targets.
+                // Applies to both `jmp` switch tables and `call [cs:reg*4+base]`
+                // function dispatch tables (segment override is transparent in flat
+                // 32-bit memory model).
+                if (insn.mnemonic() == iced_x86::Mnemonic::Jmp || is_call(&insn))
+                    && let Some(base_va) = jump_table_base(&insn)
+                    && let Some(mut tbl_off) = ctx.fw.va_to_offset(base_va)
+                {
+                    while tbl_off + 4 <= content.len() {
+                        let entry = read_u32_le(content, tbl_off);
+                        if !ctx.fw.contains_va(entry) {
+                            break;
+                        }
+                        let suppress = ctx
+                            .fw
+                            .va_to_offset(entry)
+                            .map(|t_off| {
+                                target_is_string_interior(content, &is_code, t_off)
+                                    || target_is_insn_interior(
+                                        content,
+                                        ctx.fw,
+                                        ctx.code_offsets,
+                                        &is_code,
+                                        t_off,
+                                    )
+                            })
+                            .unwrap_or(false);
+                        if !suppress && !sym_map.is_known_va(entry) {
+                            targets.insert(entry);
+                        }
+                        tbl_off += 4;
+                    }
                 }
             }
         } else {

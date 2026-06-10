@@ -469,7 +469,7 @@ pub fn discover_uncovered_code(
 
 /// If operand 0 of `insn` is `[reg*4 + disp32]` with no base register, as in
 /// an indirect jump or call through a table, return disp32: the table base VA.
-fn jump_table_base(insn: &iced_x86::Instruction) -> Option<u32> {
+pub fn jump_table_base(insn: &iced_x86::Instruction) -> Option<u32> {
     use iced_x86::{OpKind, Register};
     let disp = insn.memory_displacement64() as u32;
     (insn.op0_kind() == OpKind::Memory
