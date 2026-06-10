@@ -113,7 +113,7 @@ fn main() -> Result<()> {
     // (printable ASCII maps to arithmetic/branch opcodes), causing
     // discover_uncovered_code to misclassify them as unreachable code.
     // Scan every 4-byte window for firmware-range values that point to
-    // null-terminated printable-ASCII strings (≥3 chars before the NUL).
+    // null-terminated printable-ASCII strings (at least 2 chars before the NUL).
     for off in 0..fw.content.len().saturating_sub(3) {
         let word = u32::from_le_bytes(fw.content[off..off + 4].try_into().unwrap());
         if let Some(str_off) = fw.va_to_offset(word) {
@@ -131,7 +131,7 @@ fn main() -> Result<()> {
                     break;
                 }
             }
-            if is_cstring && char_count >= 3 {
+            if is_cstring && char_count >= 2 {
                 for k in 0..=(char_count) {
                     protected_offsets.insert(str_off + k);
                 }
