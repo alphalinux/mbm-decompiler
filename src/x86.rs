@@ -618,11 +618,18 @@ pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32, bits: u32) -> bool {
 }
 
 /// Returns true if this instruction terminates a basic block without
-/// fall-through (unconditional jmp, ret, hlt, ud2).
+/// fall-through (jmp, ret/retf, iret*, hlt, ud2).
 pub fn is_block_terminator(insn: &Instruction) -> bool {
     matches!(
         insn.mnemonic(),
-        Mnemonic::Ret | Mnemonic::Retf | Mnemonic::Hlt | Mnemonic::Ud2 | Mnemonic::Jmp
+        Mnemonic::Ret
+            | Mnemonic::Retf
+            | Mnemonic::Hlt
+            | Mnemonic::Ud2
+            | Mnemonic::Jmp
+            | Mnemonic::Iret
+            | Mnemonic::Iretd
+            | Mnemonic::Iretq
     )
 }
 
