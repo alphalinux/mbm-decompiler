@@ -575,7 +575,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             continue;
         } else {
             if last_was_code && !ctx.symbols.contains_key(&va) {
-                writeln!(out, "; ── data ──").unwrap();
+                writeln!(out, "; data").unwrap();
             }
             last_was_code = false;
             // Capture then reset float-run state. Reset here so stale `true`
