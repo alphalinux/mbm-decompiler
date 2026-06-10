@@ -340,9 +340,8 @@ fn main() -> Result<()> {
         .collect();
     boundary_offsets.extend(&code_offsets);
 
-    // Pre-compute auto-labels using initial code_offsets so their offsets can
-    // serve as gap-fill boundaries. NOP instructions added by gap-fill don't
-    // reference any VAs, so the set is stable across the fill.
+    // Bootstrap auto-labels from the pre-fill code_offsets; they serve only as
+    // gap-fill boundaries and are recomputed after the fill.
     let empty_labels = HashSet::new();
     let bootstrap_ctx = OutputContext {
         fw: &fw,
@@ -356,8 +355,8 @@ fn main() -> Result<()> {
         annotations: &annotations,
         auto_labels: &empty_labels,
     };
-    let (auto_labels, must_keep) = compute_auto_labels(&bootstrap_ctx);
-    for &va in &auto_labels {
+    let (bootstrap_labels, _) = compute_auto_labels(&bootstrap_ctx);
+    for &va in &bootstrap_labels {
         if let Some(off) = fw.va_to_offset(va) {
             boundary_offsets.insert(off);
         }
@@ -399,7 +398,6 @@ fn main() -> Result<()> {
     );
 
     // ── Prune auto-labels: remove orphans ────────────────────────────────
-    let mut auto_labels = auto_labels;
     macro_rules! make_ctx {
         ($al:expr) => {
             OutputContext {
@@ -416,6 +414,13 @@ fn main() -> Result<()> {
             }
         };
     }
+    // Recompute auto-labels and must_keep with the FINAL code_offsets (after
+    // fill_padding_gaps). The bootstrap pass above ran before alignment-NOP
+    // padding was in code_offsets, so a bogus instruction decoded inside padding
+    // (or overlapping a real instruction) had no NOP anchor and could be trusted
+    // as a branch, creating an instruction-splitting must_keep label. With the
+    // padding present, shadowed_code_starts tiles those overlaps away.
+    let (mut auto_labels, must_keep) = compute_auto_labels(&make_ctx!(&empty_labels));
     // A fast structural scan (no string building) finds which labels are
     // referenced. It reports candidate targets filtered by membership in
     // auto_labels, so one pass is a fixed point.
