@@ -20,7 +20,7 @@ mod x86;
 use firmware::Firmware;
 use output::{
     OutputContext, build_asm_string, collect_referenced_auto_labels, compute_auto_labels,
-    generate_output,
+    generate_output, insn_interior_labels,
 };
 use x86::decode_insn_bits;
 
@@ -383,6 +383,13 @@ fn main() -> Result<()> {
     // auto_labels, so one pass is a fixed point.
     let referenced = collect_referenced_auto_labels(&make_ctx!(&auto_labels));
     auto_labels.retain(|va| referenced.contains(va) || must_keep.contains(va));
+    // Post-convergence strip: remove labels that land inside a recognized
+    // instruction's byte span. fill_padding_gaps may have extended code_offsets
+    // after the bootstrap scan, so some instruction-interior false positives
+    // survive must_keep in the loop above. Apply once with the final code_offsets.
+    let interior = insn_interior_labels(&make_ctx!(&auto_labels));
+    auto_labels.retain(|va| !interior.contains(va));
+
     let asm_string = build_asm_string(&make_ctx!(&auto_labels));
 
     // ── Generate output ───────────────────────────────────────────────────

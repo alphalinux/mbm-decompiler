@@ -1458,8 +1458,22 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     let content = &ctx.fw.content;
     let insn_map = build_insn_map(ctx.fw, ctx.code_offsets, ctx.bit16_code_offsets);
+    let is_code = build_is_code_bitmap(ctx);
     let auto = ctx.auto_labels;
     let mut refs: HashSet<u32> = HashSet::new();
+
+    // Return true if `va` is an instruction-interior or string-interior false
+    // positive. Branch targets reach auto_labels without the interior checks;
+    // don't count them as references.
+    let is_suppressed = |va: u32| -> bool {
+        ctx.fw
+            .va_to_offset(va)
+            .map(|t_off| {
+                target_is_string_interior(content, &is_code, t_off)
+                    || target_is_insn_interior(content, ctx.fw, ctx.code_offsets, &is_code, t_off)
+            })
+            .unwrap_or(false)
+    };
 
     // Code instructions: branch targets, VA immediates, absolute mem-refs.
     for (&off, &ilen) in &insn_map {
@@ -1472,22 +1486,24 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
         if insn.is_invalid() {
             continue;
         }
-        if let Some(t) = get_branch_target(&insn) {
-            if auto.contains(&t) {
-                refs.insert(t);
-            }
+        if let Some(t) = get_branch_target(&insn)
+            && auto.contains(&t)
+            && !is_suppressed(t)
+        {
+            refs.insert(t);
         }
-        if !is_bitop_reg_imm(&insn) {
-            if let Some(imm) = find_va_immediate(&insn, |v| ctx.fw.contains_va(v)) {
-                if auto.contains(&imm) {
-                    refs.insert(imm);
-                }
-            }
+        if !is_bitop_reg_imm(&insn)
+            && let Some(imm) = find_va_immediate(&insn, |v| ctx.fw.contains_va(v))
+            && auto.contains(&imm)
+            && !is_suppressed(imm)
+        {
+            refs.insert(imm);
         }
-        if let Some(mem) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v)) {
-            if auto.contains(&mem) {
-                refs.insert(mem);
-            }
+        if let Some(mem) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v))
+            && auto.contains(&mem)
+            && !is_suppressed(mem)
+        {
+            refs.insert(mem);
         }
     }
 
@@ -1661,6 +1677,59 @@ fn target_is_string_interior(content: &[u8], is_code: &[bool], t_off: usize) -> 
         && (is_str_byte(content[t_off - 2]) || content[t_off - 2] == 0x00)
 }
 
+/// True if `t_off` appears to fall inside a multi-byte instruction.
+///
+/// Tries decoding from 1..=4 bytes before `t_off` (stopping at any recognized
+/// code boundary). If any such decode produces a valid instruction whose byte
+/// span covers `t_off`, the target is in the interior of that instruction and
+/// should be suppressed.
+fn target_is_insn_interior(
+    content: &[u8],
+    fw: &Firmware,
+    code_offsets: &std::collections::BTreeSet<usize>,
+    is_code: &[bool],
+    t_off: usize,
+) -> bool {
+    if code_offsets.contains(&t_off) {
+        return false;
+    }
+    if t_off < is_code.len() && is_code[t_off] {
+        return true;
+    }
+    // In string/data regions the byte before the target is printable ASCII or NUL
+    // (C-string terminator). Lookback decodes are unreliable there (e.g. 0x00
+    // decodes as `add`), so bail out and leave string-boundary labels alone.
+    if t_off >= 1 && (is_str_byte(content[t_off - 1]) || content[t_off - 1] == 0x00) {
+        return false;
+    }
+    for lookback in 1..=4usize {
+        if t_off < lookback {
+            break;
+        }
+        let start = t_off - lookback;
+        if code_offsets.contains(&start) {
+            break;
+        }
+        if start < is_code.len() && is_code[start] {
+            // `start` is an interior byte of a recognized instruction.
+            // Decoding from there gives garbage; skip this lookback distance
+            // (the loop will break when it reaches the instruction's start byte).
+            continue;
+        }
+        let insn = decode_insn_bits(&content[start..], fw.offset_to_va(start), 32);
+        if !insn.is_invalid() && insn.len() > lookback {
+            // Require the byte immediately before the candidate instruction start
+            // to itself be inside a recognized instruction. This confirms we are
+            // right after real code and not in the middle of arbitrary data bytes
+            // (e.g. 0xdeadbeef) that happen to decode as a spanning instruction.
+            if start > 0 && is_code[start - 1] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Walk all code offsets, disassemble, and collect firmware VAs that need
 /// auto-generated labels:
 /// - direct branch/call targets
@@ -1704,30 +1773,47 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
             // All other instructions (including mov reg,imm32) use the string-interior
             // filter below to suppress numeric constants that coincidentally fall in
             // the firmware VA range (e.g. arithmetic operands inside string data).
-            if !is_bitop_reg_imm(&insn) {
-                if let Some(target) = find_va_immediate(&insn, |v| ctx.fw.contains_va(v)) {
-                    if !sym_map.is_known_va(target) {
-                        let is_str_int = ctx
-                            .fw
-                            .va_to_offset(target)
-                            .map(|t_off| target_is_string_interior(content, &is_code, t_off))
-                            .unwrap_or(false);
-                        if !is_str_int {
-                            targets.insert(target);
-                        }
-                    }
+            if !is_bitop_reg_imm(&insn)
+                && let Some(target) = find_va_immediate(&insn, |v| ctx.fw.contains_va(v))
+                && !sym_map.is_known_va(target)
+            {
+                let suppress = ctx
+                    .fw
+                    .va_to_offset(target)
+                    .map(|t_off| {
+                        target_is_string_interior(content, &is_code, t_off)
+                            || target_is_insn_interior(
+                                content,
+                                ctx.fw,
+                                ctx.code_offsets,
+                                &is_code,
+                                t_off,
+                            )
+                    })
+                    .unwrap_or(false);
+                if !suppress {
+                    targets.insert(target);
                 }
             }
-            if let Some(target) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v)) {
-                if !sym_map.is_known_va(target) {
-                    let is_str_int = ctx
-                        .fw
-                        .va_to_offset(target)
-                        .map(|t_off| target_is_string_interior(content, &is_code, t_off))
-                        .unwrap_or(false);
-                    if !is_str_int {
-                        targets.insert(target);
-                    }
+            if let Some(target) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v))
+                && !sym_map.is_known_va(target)
+            {
+                let suppress = ctx
+                    .fw
+                    .va_to_offset(target)
+                    .map(|t_off| {
+                        target_is_string_interior(content, &is_code, t_off)
+                            || target_is_insn_interior(
+                                content,
+                                ctx.fw,
+                                ctx.code_offsets,
+                                &is_code,
+                                t_off,
+                            )
+                    })
+                    .unwrap_or(false);
+                if !suppress {
+                    targets.insert(target);
                 }
             }
         }
@@ -1762,13 +1848,22 @@ fn collect_data_pointer_targets(
                 // Also suppress if the source bytes are inside a string literal
                 // (e.g. "%8s  \0" contains bytes 73 20 20 00 = VA 0x00202073).
                 let src_in_string = target_is_string_interior(content, &is_code, off);
-                let is_string_interior = src_in_string
+                let suppress = src_in_string
                     || ctx
                         .fw
                         .va_to_offset(word)
-                        .map(|t_off| target_is_string_interior(content, &is_code, t_off))
+                        .map(|t_off| {
+                            target_is_string_interior(content, &is_code, t_off)
+                                || target_is_insn_interior(
+                                    content,
+                                    ctx.fw,
+                                    ctx.code_offsets,
+                                    &is_code,
+                                    t_off,
+                                )
+                        })
                         .unwrap_or(false);
-                if !is_string_interior && !sym_map.is_known_va(word) && !targets.contains(&word) {
+                if !suppress && !sym_map.is_known_va(word) && !targets.contains(&word) {
                     targets.insert(word);
                 }
             } else {
@@ -1862,6 +1957,29 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) 
         .collect();
 
     (labels, must_keep)
+}
+
+/// Return the subset of `ctx.auto_labels` that land inside a recognized
+/// instruction's byte span (instruction-interior false positives).
+///
+/// Catches direct branch targets and indirect-branch memory operands, which
+/// `compute_auto_labels` keeps without running `target_is_insn_interior` on
+/// them.
+pub fn insn_interior_labels(ctx: &OutputContext) -> HashSet<u32> {
+    let is_code = build_is_code_bitmap(ctx);
+    let content = &ctx.fw.content;
+    ctx.auto_labels
+        .iter()
+        .copied()
+        .filter(|&va| {
+            ctx.fw
+                .va_to_offset(va)
+                .map(|t_off| {
+                    target_is_insn_interior(content, ctx.fw, ctx.code_offsets, &is_code, t_off)
+                })
+                .unwrap_or(false)
+        })
+        .collect()
 }
 
 /// Walk all code offsets and build a reverse call map:
