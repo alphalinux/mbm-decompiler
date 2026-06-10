@@ -344,10 +344,13 @@ def imgslice(a, ln):
 
 # ── reference counting (operand uses of L_/global symbols) ──────────────────
 defs = {}  # name -> addr
+dead_labels = set()  # labels annotated with "; dead": intentionally unreachable
 for u in units:
     if u["kind"] == "label":
         nm = u["src"].split(":", 1)[0]
         defs[nm] = u["addr"]
+        if "; dead" in u["src"]:
+            dead_labels.add(nm)
 refcount = {nm: 0 for nm in defs}
 imm_only = {nm: True for nm in defs}  # all refs are push/mov-imm (data-pointer use)
 branch_ref = {
@@ -525,7 +528,7 @@ while i < len(rawdb):
     # decoded from a different entry point, not a misclassification. Also
     # suppress when the inner label is annotated "; dead" (decompiler artifact).
     def _inner_label_ok(nm):
-        return branch_ref.get(nm, False) or refcount.get(nm, 0) > 0
+        return branch_ref.get(nm, False) or refcount.get(nm, 0) > 0 or nm in dead_labels
 
     if any(
         addr_to_label.get(x, "").startswith("L_0x")
@@ -550,7 +553,7 @@ for u in real:
 
 # CHECK dead-label (L_ label with zero references)
 for nm, addr in defs.items():
-    if nm.startswith("L_0x") and refcount.get(nm, 0) == 0:
+    if nm.startswith("L_0x") and refcount.get(nm, 0) == 0 and nm not in dead_labels:
         add("ERROR", "dead-label", addr, nm)
 
 # CHECK ptr-to-interior: a standalone `dd 0x<addr>` pointer word (e.g. a

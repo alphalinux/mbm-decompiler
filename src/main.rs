@@ -20,7 +20,7 @@ mod x86;
 use firmware::Firmware;
 use output::{
     OutputContext, build_asm_string, collect_referenced_auto_labels, compute_auto_labels,
-    generate_output, insn_interior_labels,
+    generate_output, insn_interior_labels, shadowed_code_starts,
 };
 use x86::decode_insn_bits;
 
@@ -322,6 +322,7 @@ fn main() -> Result<()> {
         "Unreachable code entry points found: {}",
         uncovered_entries.len()
     );
+    let uncovered_entry_vas: HashSet<u32> = uncovered_entries.iter().copied().collect();
     // The scan is linear; BFS reaches the shared epilogues it jumps to.
     code_offsets.extend(discover::discover_code(
         &fw,
@@ -342,7 +343,8 @@ fn main() -> Result<()> {
 
     // Bootstrap auto-labels from the pre-fill code_offsets; they serve only as
     // gap-fill boundaries and are recomputed after the fill.
-    let empty_labels = HashSet::new();
+    let empty_labels: HashSet<u32> = HashSet::new();
+    let empty_dead: HashSet<u32> = HashSet::new();
     let bootstrap_ctx = OutputContext {
         fw: &fw,
         symbols: &symbols,
@@ -354,6 +356,7 @@ fn main() -> Result<()> {
         bit16_code_offsets: &bit16_code_offsets,
         annotations: &annotations,
         auto_labels: &empty_labels,
+        dead_entries: &empty_dead,
     };
     let (bootstrap_labels, _) = compute_auto_labels(&bootstrap_ctx);
     for &va in &bootstrap_labels {
@@ -398,42 +401,69 @@ fn main() -> Result<()> {
     );
 
     // ── Prune auto-labels: remove orphans ────────────────────────────────
-    macro_rules! make_ctx {
-        ($al:expr) => {
-            OutputContext {
-                fw: &fw,
-                symbols: &symbols,
-                symtab_entries: &symtab_entries,
-                smv_entries: &smv_entries,
-                name_strings: &name_strings,
-                plain_name_strings: &plain_name_strings,
-                code_offsets: &code_offsets,
-                bit16_code_offsets: &bit16_code_offsets,
-                annotations: &annotations,
-                auto_labels: $al,
-            }
-        };
-    }
+    // Every context below differs from `base` only in its label sets.
+    let base = OutputContext {
+        fw: &fw,
+        symbols: &symbols,
+        symtab_entries: &symtab_entries,
+        smv_entries: &smv_entries,
+        name_strings: &name_strings,
+        plain_name_strings: &plain_name_strings,
+        code_offsets: &code_offsets,
+        bit16_code_offsets: &bit16_code_offsets,
+        annotations: &annotations,
+        auto_labels: &empty_labels,
+        dead_entries: &empty_dead,
+    };
     // Recompute auto-labels and must_keep with the FINAL code_offsets (after
     // fill_padding_gaps). The bootstrap pass above ran before alignment-NOP
     // padding was in code_offsets, so a bogus instruction decoded inside padding
     // (or overlapping a real instruction) had no NOP anchor and could be trusted
     // as a branch, creating an instruction-splitting must_keep label. With the
     // padding present, shadowed_code_starts tiles those overlaps away.
-    let (mut auto_labels, must_keep) = compute_auto_labels(&make_ctx!(&empty_labels));
+    let (mut auto_labels, must_keep) = compute_auto_labels(&base);
     // A fast structural scan (no string building) finds which labels are
     // referenced. It reports candidate targets filtered by membership in
     // auto_labels, so one pass is a fixed point.
-    let referenced = collect_referenced_auto_labels(&make_ctx!(&auto_labels));
+    let referenced = collect_referenced_auto_labels(&OutputContext {
+        auto_labels: &auto_labels,
+        ..base
+    });
     auto_labels.retain(|va| referenced.contains(va) || must_keep.contains(va));
-    // Post-convergence strip: remove labels that land inside a recognized
-    // instruction's byte span. fill_padding_gaps may have extended code_offsets
-    // after the bootstrap scan, so some instruction-interior false positives
-    // survive must_keep in the loop above. Apply once with the final code_offsets.
-    let interior = insn_interior_labels(&make_ctx!(&auto_labels));
+    // Strip labels that the lookback decode in target_is_insn_interior places
+    // inside an instruction. Direct branch targets and indirect-branch memory
+    // operands skip that check in compute_auto_labels and land in must_keep,
+    // so they can survive above.
+    let interior = insn_interior_labels(&OutputContext {
+        auto_labels: &auto_labels,
+        ..base
+    });
     auto_labels.retain(|va| !interior.contains(va));
 
-    let asm_string = build_asm_string(&make_ctx!(&auto_labels));
+    // Uncovered entries with no inbound branch reference get a `; dead` comment on
+    // their label so the checker distinguishes them from real dead-label bugs.
+    // Skip entries whose offsets are "shadowed" (covered by an earlier instruction's
+    // byte span in the emitter's linear pass) because adding a label there splits
+    // the instruction into db bytes and causes cascading errors.
+    let shadowed = shadowed_code_starts(&base);
+    let dead_entries: HashSet<u32> = uncovered_entry_vas
+        .iter()
+        .copied()
+        .filter(|va| {
+            !auto_labels.contains(va)
+                && fw
+                    .va_to_offset(*va)
+                    .map(|off| !shadowed.contains(&off))
+                    .unwrap_or(false)
+        })
+        .collect();
+    auto_labels.extend(dead_entries.iter().copied());
+
+    let asm_string = build_asm_string(&OutputContext {
+        auto_labels: &auto_labels,
+        dead_entries: &dead_entries,
+        ..base
+    });
 
     // ── Generate output ───────────────────────────────────────────────────
     generate_output(&asm_string, &args.output)?;

@@ -30,6 +30,11 @@ pub struct OutputContext<'a> {
     pub bit16_code_offsets: &'a BTreeSet<usize>,
     pub annotations: &'a Annotations,
     pub auto_labels: &'a HashSet<u32>,
+    /// VAs discovered by discover_uncovered_code that have no inbound reference
+    /// (no symbol, no data pointer, no direct branch). Labels for these get a
+    /// `; dead` suffix so check_classification.py can distinguish intentional
+    /// unreachable entries from real dead-label bugs.
+    pub dead_entries: &'a HashSet<u32>,
 }
 
 fn bits_for(off: usize, bit16: &BTreeSet<usize>) -> u32 {
@@ -452,7 +457,11 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         } else if sym_map.auto_labels.contains(&va) {
             // Branch target: use annotation label if present, else auto-generate.
             let name = sym_map.name_for(va).unwrap_or_else(|| label_for_va(va));
-            writeln!(out, "{}:", name).unwrap();
+            if ctx.dead_entries.contains(&va) {
+                writeln!(out, "{}:  ; dead", name).unwrap();
+            } else {
+                writeln!(out, "{}:", name).unwrap();
+            }
         } else if ctx.annotations.labels.contains_key(&va) {
             // Annotation-label-only VA (not a VxWorks symbol, not an auto label):
             // still needs its definition emitted.
@@ -494,12 +503,21 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     }
                     // NOP_JMP: `jmp short +N` where all N bytes after the jump
                     // are 0x90 NOPs already in code_offsets (gap-filled).
+                    // Dead labels (from discover_uncovered_code with no inbound ref)
+                    // inside the span are allowed; they are absorbed by the macro.
                     if let [0xeb, n] = slice {
                         let n = *n as usize;
                         let total = 2 + n;
+                        let has_live_label_inside = (1..total).any(|k| {
+                            let va = ctx.fw.offset_to_va(off) + k as u32;
+                            (ctx.symbols.contains_key(&va)
+                                || ctx.annotations.labels.contains_key(&va)
+                                || sym_map.is_known_va(va))
+                                && !ctx.dead_entries.contains(&va)
+                        });
                         if n > 0
                             && off + total <= content.len()
-                            && !has_label_inside(off, total, ctx, &sym_map)
+                            && !has_live_label_inside
                             && content[off + 2..off + total].iter().all(|&b| b == 0x90)
                             && (off + 2..off + total).all(|o| insn_map.contains_key(&o))
                         {
@@ -1643,7 +1661,7 @@ fn has_label_inside(off: usize, len: usize, ctx: &OutputContext, sym_map: &Symbo
 /// target or auto-label derived from them is bogus and would split a real
 /// instruction into `db` bytes. Computed by greedy left-to-right tiling, which
 /// matches the emitter's own walk within a code run.
-fn shadowed_code_starts(ctx: &OutputContext) -> HashSet<usize> {
+pub fn shadowed_code_starts(ctx: &OutputContext) -> HashSet<usize> {
     let len = ctx.fw.content.len();
     let mut shadow = HashSet::new();
     let mut end = 0usize;
@@ -1951,8 +1969,7 @@ fn collect_data_pointer_targets(
 
 /// Compute the full set of firmware VAs that need auto-generated labels.
 /// Combines branch/call/immediate targets from code and data-pointer targets
-/// from data regions. Use with an `OutputContext` whose `auto_labels` is
-/// pre-set to an empty set (bootstrap call).
+/// from data regions. Ignores `ctx.auto_labels`.
 ///
 /// Returns `(labels, must_keep)` where `must_keep` is the subset of
 /// `collect_branch_targets` results (branch/call targets, VA immediates,
