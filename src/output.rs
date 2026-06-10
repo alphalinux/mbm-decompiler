@@ -1678,9 +1678,32 @@ fn collect_data_pointer_targets(
 ) {
     let content = &ctx.fw.content;
     let len = content.len();
+
+    // Build a byte-indexed coverage bitmap: true for every byte that belongs to
+    // any instruction (start or interior). The loop below advances in 4-byte
+    // steps, so without this a 4-byte window starting at an interior byte of a
+    // multi-byte instruction would be read as a data pointer, producing spurious
+    // auto-labels for coincidental VA-shaped values inside instruction encodings.
+    let mut is_code = vec![false; len];
+    for &off in ctx.code_offsets {
+        if off >= len {
+            continue;
+        }
+        let bits = if ctx.bit16_code_offsets.contains(&off) {
+            16
+        } else {
+            32
+        };
+        let insn = decode_insn_bits(&content[off..], ctx.fw.offset_to_va(off), bits);
+        if insn.is_invalid() || insn.len() == 0 {
+            continue;
+        }
+        is_code[off..off + insn.len()].fill(true);
+    }
+
     let mut off = 0;
     while off + 4 <= len {
-        if !ctx.code_offsets.contains(&off) {
+        if !(off..off + 4).any(|b| is_code[b]) {
             let word = read_u32_le(content, off);
             if ctx.fw.contains_va(word) {
                 // Treat as a firmware pointer; do not apply cstring heuristic.
