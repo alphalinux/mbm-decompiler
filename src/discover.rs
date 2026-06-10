@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use crate::firmware::{Firmware, cstring_len, is_str_byte};
 use crate::x86::{
     decode_insn, decode_insn_bits, get_branch_target, is_block_terminator, is_call,
-    is_conditional_branch,
+    is_conditional_branch, is_loope_or_loopne,
 };
 
 /// Upper bound on the entries scanned in one indirect jump or call table.
@@ -386,6 +386,24 @@ pub fn discover_uncovered_code(
             let insn = decode_insn(&content[cur..], fw.offset_to_va(cur));
             if insn.is_invalid() || insn.len() == 0 {
                 break false;
+            }
+            // loope/loopne with a target outside the current candidate run
+            // and outside already-known code almost always means a data byte
+            // (0xe0/0xe1) was misread as an instruction. Real backward
+            // loops branch back into the run we already scanned [off, cur);
+            // real forward loops land in already-classified code.
+            if is_loope_or_loopne(&insn) {
+                let target_in_run_or_code = get_branch_target(&insn)
+                    .and_then(|t| fw.va_to_offset(t))
+                    .is_some_and(|t_off| {
+                        // backward branch into the current candidate run
+                        (t_off >= off && t_off < cur)
+                        // or already classified as code
+                        || (t_off < len && coverage[t_off] != 0)
+                    });
+                if !target_in_run_or_code {
+                    break false;
+                }
             }
             if insn.len() == 2 && content[cur] == 0x00 && cur + 1 < len && content[cur + 1] == 0x00
             {

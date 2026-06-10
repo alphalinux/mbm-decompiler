@@ -654,6 +654,17 @@ pub fn is_conditional_branch(insn: &Instruction) -> bool {
     )
 }
 
+/// Returns true if this is a loope/loopne instruction.
+///
+/// loope (0xe1) and loopne (0xe0) are not used in compiler-generated code
+/// for this firmware. Data bytes with those values (e.g. in index tables or
+/// string data) decode as loop variants and cause `discover_uncovered_code` to
+/// misclassify data runs as code. `loop` (0xe2) is not matched: real
+/// unreachable code uses it, and matching it breaks byte-exact reassembly.
+pub fn is_loope_or_loopne(insn: &Instruction) -> bool {
+    matches!(insn.mnemonic(), Mnemonic::Loope | Mnemonic::Loopne)
+}
+
 /// Returns true if this instruction is any form of call.
 pub fn is_call(insn: &Instruction) -> bool {
     insn.mnemonic() == Mnemonic::Call
