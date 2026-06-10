@@ -685,9 +685,14 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     let w = read_u32_le(content, off);
                     ctx.fw.contains_va(w)
                 };
-            let va_is_labeled =
-                sym_map.auto_labels.contains(&va) || ctx.annotations.labels.contains_key(&va);
-            let min_str_len = if va_is_labeled { 2 } else { 4 };
+            // A VA with a VxWorks symbol, auto label, or annotation label is
+            // high-confidence: a short printable+NUL run there is a string
+            // (e.g. facility tags FAC_SMG="SMG", FAC_PMUS="SRV", or a bare "\n"
+            // printf fragment), so allow a single char.
+            let va_is_labeled = sym_map.auto_labels.contains(&va)
+                || ctx.annotations.labels.contains_key(&va)
+                || ctx.symbols.contains_key(&va);
+            let min_str_len = if va_is_labeled { 1 } else { 4 };
             if !looks_like_ptr {
                 if let Some(str_total_len) = cstring_len(content, off, min_str_len, is_str_byte) {
                     if off + str_total_len <= len {
