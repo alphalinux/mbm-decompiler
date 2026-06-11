@@ -850,7 +850,17 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             let va_is_labeled = sym_map.auto_labels.contains(&va)
                 || ctx.annotations.labels.contains_key(&va)
                 || ctx.symbols.contains_key(&va);
-            let min_str_len = if va_is_labeled { 1 } else { 4 };
+            // In a null-terminated string pool the byte immediately before the
+            // current offset is 0x00 (end of a prior string), so short entries
+            // like "%d" are unambiguously strings, not data coincidences.
+            let prev_is_nul = off > 0 && content[off - 1] == 0x00;
+            let min_str_len = if va_is_labeled {
+                1
+            } else if prev_is_nul {
+                2
+            } else {
+                4
+            };
             if !looks_like_ptr && !in_struct_table {
                 if let Some(str_total_len) = cstring_len(content, off, min_str_len, is_db_text_byte)
                     && off + str_total_len <= len
@@ -1828,6 +1838,20 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         writeln!(out, "\ttimes {z} db\t0x00").unwrap();
                     }
                     off += z;
+                    continue;
+                }
+                // Single leading null at a 4-byte-aligned position followed by
+                // a printable run that extends past the 4-byte boundary: emit
+                // the null as a bare db so the next iteration sees the string.
+                // Without this, the generic dd emitter swallows \0+printable
+                // bytes as an opaque word (e.g. \0Unk → dd 0x6b6e5500) and
+                // splits the string (e.g. "Unknown" → dd + "nown...").
+                if z == 1
+                    && off.is_multiple_of(4)
+                    && text_run_len(content, off + 1, is_db_text_byte) >= 4
+                {
+                    writeln!(out, "\tdb\t0x00").unwrap();
+                    off += 1;
                     continue;
                 }
             }
