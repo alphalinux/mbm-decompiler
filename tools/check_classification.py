@@ -200,6 +200,7 @@ DATA_MACROS = {
     "SDR_ENTRY",
     "SDR_ENTRY_RAW",
     "LM80_ENTRY",
+    "FL_DIR_ENTRY",
 }
 PAD_MACROS = {"NOP2", "NOP3", "NOP4", "NOP6", "NOP7", "NOP_JMP", "nop"}
 

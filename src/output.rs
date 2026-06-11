@@ -368,6 +368,16 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out, "\tdd\t%1, %2, 0").unwrap();
     writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
+    // FL_DIR_ENTRY: one 32-byte row of flDirLayout
+    // {base_offset, name[20], type, size_mask}.
+    writeln!(out, "%macro FL_DIR_ENTRY 4").unwrap();
+    writeln!(out, "\tdd\t%1").unwrap();
+    writeln!(out, "%%n:").unwrap();
+    writeln!(out, "\tdb\t%4, 0").unwrap();
+    writeln!(out, "\ttimes 20-($ - %%n) db 0").unwrap();
+    writeln!(out, "\tdd\t%2, %3").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
     // BSS symbols live in RAM (outside firmware image); define as absolute equates
     // so VXSYM entries and data dd references can use their names.
     let bss_syms = (ctx.symbols.values())
@@ -1138,6 +1148,41 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         off += 64;
                         continue;
                     }
+                }
+            }
+
+            // FL_DIR_ENTRY: 32-byte flash partition descriptor in flDirLayout.
+            // Layout: dd base_offset; 20B null-padded name; dd type; dd size_mask.
+            if current_sym_name == "flDirLayout"
+                && off.is_multiple_of(4)
+                && off + 32 <= len
+                && !has_named_label_inside(off, 32, ctx)
+            {
+                let base_offset = read_u32_le(content, off);
+                let name_field = &content[off + 4..off + 24];
+                let valid_name = name_field[0] > 0x20
+                    && name_field[0] <= 0x7e
+                    && name_field.iter().position(|&b| b == 0).is_some_and(|nul| {
+                        name_field[..nul].iter().all(|&b| b > 0x20 && b <= 0x7e)
+                            && name_field[nul + 1..].iter().all(|&b| b == 0)
+                    });
+                if valid_name {
+                    let type_ = read_u32_le(content, off + 24);
+                    let size_mask = read_u32_le(content, off + 28);
+                    let base_va = ctx.fw.offset_to_va(off);
+                    emit_inner_label_equs(
+                        &mut out,
+                        &sym_map,
+                        base_va,
+                        32,
+                        &current_sym_name,
+                        current_sym_start_va,
+                    );
+                    let nul = name_field.iter().position(|&b| b == 0).unwrap();
+                    let name = escape_for_nasm(&name_field[..nul]);
+                    writeln!(out, "\tFL_DIR_ENTRY\t{base_offset:#010x}, {type_:#010x}, {size_mask:#010x}, {name}").unwrap();
+                    off += 32;
+                    continue;
                 }
             }
 
