@@ -240,6 +240,13 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out, "\ttimes %1 nop").unwrap();
     writeln!(out, "%%nop_end:").unwrap();
     writeln!(out, "%endmacro").unwrap();
+    writeln!(out, "%macro STUB_FUNC 0").unwrap();
+    writeln!(out, "\tpush\tebp").unwrap();
+    writeln!(out, "\tmov\tebp, esp").unwrap();
+    writeln!(out, "\tmov\tesp, ebp").unwrap();
+    writeln!(out, "\tpop\tebp").unwrap();
+    writeln!(out, "\tret").unwrap();
+    writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
     // EXT80: Diab software-FP 80-bit extended-precision constant triplet.
     // Memory layout: mant_lo (4B, bits 31:0), mant_hi (4B, bits 63:32,
@@ -1629,6 +1636,17 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     off += z;
                     continue;
                 }
+                // STUB_FUNC: push ebp / mov ebp,esp / mov esp,ebp / pop ebp / ret
+                const STUB_FUNC_BYTES: &[u8] = &[0x55, 0x89, 0xe5, 0x89, 0xec, 0x5d, 0xc3];
+                if off + 7 <= len
+                    && content[off..off + 7] == *STUB_FUNC_BYTES
+                    && !has_label_inside(off, 7, ctx, &sym_map)
+                {
+                    writeln!(out, "\tSTUB_FUNC").unwrap();
+                    off += 7;
+                    continue;
+                }
+
                 // LEA ESI alignment NOPs: emit via NOPn macro. padding_nop_len also
                 // matches 0x90 and jmp-over-NOP runs, which stay as they are.
                 if content[off] == 0x8d {
