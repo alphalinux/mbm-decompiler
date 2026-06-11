@@ -450,6 +450,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
     // Build the instruction-length map for code offsets.
     let insn_map = build_insn_map(ctx.fw, ctx.code_offsets, ctx.bit16_code_offsets);
+    let (fpu_f64_addrs, fpu_f32_addrs) = collect_fpu_float_targets(&insn_map, ctx);
 
     let content = &ctx.fw.content;
     let len = content.len();
@@ -1733,6 +1734,28 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 }
             }
 
+            // FPU float constants: addresses referenced by `fld qword` or `fld dword`
+            // instructions. Emit before the zero-padding handler so the zero scanner
+            // cannot consume the low-order zero bytes of the mantissa as padding.
+            if fpu_f64_addrs.contains(&va)
+                && off + 8 <= len
+                && !has_label_inside(off, 8, ctx, &sym_map)
+            {
+                let bits_val = u64::from_le_bytes(content[off..off + 8].try_into().unwrap());
+                writeln!(out, "\tdq\t{}", f64_literal(bits_val)).unwrap();
+                off += 8;
+                continue;
+            }
+            if fpu_f32_addrs.contains(&va)
+                && off + 4 <= len
+                && !has_label_inside(off, 4, ctx, &sym_map)
+            {
+                let bits_val = read_u32_le(content, off);
+                writeln!(out, "\tdd\t{}", f32_literal(bits_val)).unwrap();
+                off += 4;
+                continue;
+            }
+
             // 80-bit extended-precision float triplet (Diab software-FP library layout:
             // dword0=mant_lo (bits 31:0), dword1=mant_hi (bits 63:32, integer bit at
             // bit31), dword2=exp_word ((sign<<31)|(biased_exp & 0x7fff)).
@@ -1807,6 +1830,11 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         break;
                     }
                     if symtab_by_off.contains_key(&next) {
+                        break;
+                    }
+                    // Stop before FPU float constant targets; their low bytes may be
+                    // 0x00 but they are not part of a zero-padding run.
+                    if fpu_f64_addrs.contains(&nva) || fpu_f32_addrs.contains(&nva) {
                         break;
                     }
                     // Stop before a 4-byte-aligned dword that is a firmware VA pointer;
@@ -2052,6 +2080,81 @@ fn dword_fits_dd(off: usize, ctx: &OutputContext, sym_map: &SymbolMap) -> bool {
 
 fn emit_byte(b: u8, out: &mut String) {
     writeln!(out, "\tdb\t{b:#04x}").unwrap();
+}
+
+/// Scan code instructions and return two sets of firmware VAs:
+/// - f64_addrs: targets of `fld qword [abs]` (IEEE 754 double, 8 bytes)
+/// - f32_addrs: targets of `fld dword [abs]` (IEEE 754 single, 4 bytes)
+fn collect_fpu_float_targets(
+    insn_map: &BTreeMap<usize, usize>,
+    ctx: &OutputContext,
+) -> (HashSet<u32>, HashSet<u32>) {
+    let content = &ctx.fw.content;
+    let mut f64_addrs = HashSet::new();
+    let mut f32_addrs = HashSet::new();
+    for (&off, &ilen) in insn_map {
+        if off + ilen > content.len() {
+            continue;
+        }
+        let va = ctx.fw.offset_to_va(off);
+        let bits = bits_for(off, ctx.bit16_code_offsets);
+        let insn = decode_insn_bits(&content[off..off + ilen], va, bits);
+        if insn.is_invalid() {
+            continue;
+        }
+        if insn.mnemonic() != iced_x86::Mnemonic::Fld {
+            continue;
+        }
+        let Some(mem_va) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v)) else {
+            continue;
+        };
+        match insn.memory_size() {
+            iced_x86::MemorySize::Float64 => {
+                f64_addrs.insert(mem_va);
+            }
+            iced_x86::MemorySize::Float32 => {
+                f32_addrs.insert(mem_va);
+            }
+            _ => {}
+        }
+    }
+    (f64_addrs, f32_addrs)
+}
+
+/// Format a finite float as a NASM literal, with a decimal point so NASM reads
+/// a float rather than an integer (`4096.0`, not `4096`). `Display` writes
+/// the shortest decimal that rounds back to the same value, and never an
+/// exponent, so a missing `.` means an integral value.
+fn float_literal(v: impl std::fmt::Display) -> String {
+    let s = v.to_string();
+    if s.contains('.') { s } else { format!("{s}.0") }
+}
+
+/// NASM literal for an IEEE 754 double. NaN and infinity have no decimal
+/// spelling NASM accepts, so those are emitted as a hex integer.
+fn f64_literal(bits: u64) -> String {
+    let v = f64::from_bits(bits);
+    if v.is_finite() {
+        float_literal(v)
+    } else {
+        format!("0x{bits:016x}")
+    }
+}
+
+/// NASM literal for an IEEE 754 single; see `f64_literal`. The shortest
+/// spelling for an f32 may be a rounded integer (2^30 is `1073741800`), so
+/// the exact value as an f64 wins when it is no longer (`1073741824`).
+fn f32_literal(bits: u32) -> String {
+    let v = f32::from_bits(bits);
+    if !v.is_finite() {
+        return format!("0x{bits:08x}");
+    }
+    let (short, exact) = (float_literal(v), float_literal(v as f64));
+    if exact.len() <= short.len() {
+        exact
+    } else {
+        short
+    }
 }
 
 /// Convert a 3-dword 80-bit extended-precision float (in memory: mant_lo,
@@ -2613,4 +2716,18 @@ clean:
 "#
     );
     std::fs::write(path, mk).with_context(|| format!("Writing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{f32_literal, f64_literal};
+
+    #[test]
+    fn float_literals() {
+        assert_eq!(f32_literal(0.1f32.to_bits()), "0.1");
+        assert_eq!(f32_literal(0x4e80_0000), "1073741824.0");
+        assert_eq!(f32_literal(f32::INFINITY.to_bits()), "0x7f800000");
+        assert_eq!(f64_literal(4096f64.to_bits()), "4096.0");
+        assert_eq!(f64_literal(f64::NAN.to_bits()), "0x7ff8000000000000");
+    }
 }
