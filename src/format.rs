@@ -227,9 +227,13 @@ pub fn escape_for_nasm(bytes: &[u8]) -> String {
     s.push('`');
     for &b in bytes {
         match b {
-            b'\n' => s.push_str("\\n"),
-            b'\r' => s.push_str("\\r"),
+            0x07 => s.push_str("\\a"),
+            0x08 => s.push_str("\\b"),
             b'\t' => s.push_str("\\t"),
+            b'\n' => s.push_str("\\n"),
+            0x0b => s.push_str("\\v"),
+            0x0c => s.push_str("\\f"),
+            b'\r' => s.push_str("\\r"),
             b'\\' => s.push_str("\\\\"),
             b'`' => s.push_str("\\`"),
             0x20..=0x7e => s.push(b as char),

@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 
 use crate::annotations::Annotations;
 use crate::discover::{build_insn_map, jump_table_base, padding_nop_len};
-use crate::firmware::{Firmware, cstring_len, is_str_byte};
+use crate::firmware::{Firmware, cstring_len, is_db_text_byte, is_str_byte};
 use crate::format::{
     SymbolMap, escape_for_nasm, format_data_word, format_instruction, label_for_va, sanitize_sym,
 };
@@ -712,7 +712,8 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 || ctx.symbols.contains_key(&va);
             let min_str_len = if va_is_labeled { 1 } else { 4 };
             if !looks_like_ptr {
-                if let Some(str_total_len) = cstring_len(content, off, min_str_len, is_str_byte) {
+                if let Some(str_total_len) = cstring_len(content, off, min_str_len, is_db_text_byte)
+                {
                     if off + str_total_len <= len {
                         // Find first interior label that should split this string.
                         let base_va = ctx.fw.offset_to_va(off);
@@ -1957,7 +1958,7 @@ fn collect_data_pointer_targets(
             } else {
                 // Not a firmware VA; skip cstring spans to avoid treating their
                 // printable bytes as pointer targets on subsequent 4-byte steps.
-                if let Some(str_len) = cstring_len(content, off, 2, is_str_byte) {
+                if let Some(str_len) = cstring_len(content, off, 2, is_db_text_byte) {
                     off += (str_len + 3) & !3;
                     continue;
                 }

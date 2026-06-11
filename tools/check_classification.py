@@ -676,7 +676,16 @@ for a, ln in runs:
     cf = codeflag[a - BASE : a - BASE + ln]
     if sum(cf) / ln <= 0.30 and a not in labeladdrs and ln >= 12:
         blob = imgslice(a, ln)
-        if b" " in blob:
+        if b" " not in blob:
+            continue
+        # Allow a label to sit 1-3 bytes before the run start when the
+        # intervening bytes are non-printable (e.g. a BEL prefix \x07 that
+        # is part of the same string literal but not included in the run).
+        prefix_labeled = any(
+            (a - k) in labeladdrs and not any(printable(b) for b in imgslice(a - k, k))
+            for k in range(1, 4)
+        )
+        if not prefix_labeled:
             add("INFO", "str-no-label", a, f"{ln}B '{preview(a,ln)}'")
 
 # ── report ──────────────────────────────────────────────────────────────────

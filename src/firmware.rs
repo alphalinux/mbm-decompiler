@@ -78,6 +78,13 @@ pub fn is_str_byte(b: u8) -> bool {
     matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e)
 }
 
+/// True for the bytes a `db` string run may hold: printable ASCII and the
+/// control characters `escape_for_nasm` has a C escape for (`\a` to `\r`).
+/// Wider than `is_str_byte`, which the code/data heuristics use.
+pub fn is_db_text_byte(b: u8) -> bool {
+    matches!(b, 0x07..=0x0d | 0x20..=0x7e)
+}
+
 /// Length of the run of bytes starting at `off` that `text` accepts.
 pub fn text_run_len(content: &[u8], off: usize, text: fn(u8) -> bool) -> usize {
     content
