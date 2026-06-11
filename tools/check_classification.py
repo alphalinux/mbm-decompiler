@@ -197,6 +197,9 @@ DATA_MACROS = {
     "PMUS_ENTRY",
     "PPP_ENTRY",
     "VTABLE_ENTRY",
+    "SDR_ENTRY",
+    "SDR_ENTRY_RAW",
+    "LM80_ENTRY",
 }
 PAD_MACROS = {"NOP2", "NOP3", "NOP4", "NOP6", "NOP7", "NOP_JMP", "nop"}
 

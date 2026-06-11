@@ -323,6 +323,36 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out, "\tdd\t%1, %2").unwrap();
     writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
+    // SDR_ENTRY: 32-byte Sdrr record with a printable name.
+    // {magic, d1, d2, d3, name_str}: name padded to 16 bytes with NUL.
+    writeln!(out, "%macro SDR_ENTRY 5").unwrap();
+    writeln!(out, "\tdd\t%1").unwrap();
+    writeln!(out, "\tdd\t%2, %3, %4").unwrap();
+    writeln!(out, "%%s:").unwrap();
+    writeln!(out, "\tdb\t%5, 0").unwrap();
+    writeln!(out, "\ttimes 16-($ - %%s) db 0").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
+    // SDR_ENTRY_RAW: 32-byte Sdrr record without a printable name.
+    // {magic, d1, d2, d3, val}: val is the first dword of the name field;
+    // the remaining 12 bytes of the name field are all zeros.
+    writeln!(out, "%macro SDR_ENTRY_RAW 5").unwrap();
+    writeln!(out, "\tdd\t%1").unwrap();
+    writeln!(out, "\tdd\t%2, %3, %4").unwrap();
+    writeln!(out, "\tdd\t%5").unwrap();
+    writeln!(out, "\ttimes 12 db 0").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
+    // LM80_ENTRY: 64-byte Sdrr full-sensor record (magic 0x01015aa5).
+    // {d1..d11, name_str}: 11 data dwords then 16-byte null-padded name.
+    writeln!(out, "%macro LM80_ENTRY 12").unwrap();
+    writeln!(out, "\tdd\t0x01015aa5").unwrap();
+    writeln!(out, "\tdd\t%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11").unwrap();
+    writeln!(out, "%%s:").unwrap();
+    writeln!(out, "\tdb\t%12, 0").unwrap();
+    writeln!(out, "\ttimes 16-($ - %%s) db 0").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
     // FRU_ENTRY: one row of a FRU descriptor table {name_ptr, fru_code}.
     writeln!(out, "%macro FRU_ENTRY 2").unwrap();
     writeln!(out, "\tdd\t%1, %2").unwrap();
@@ -1029,6 +1059,85 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     writeln!(out, "\tPMUS_ENTRY\t{:#010x}, {}", d[0], handler).unwrap();
                     off += 12;
                     continue;
+                }
+            }
+
+            // SDR_ENTRY / SDR_ENTRY_RAW: 32-byte Sdrr records.
+            // Known named types (valid printable name): → SDR_ENTRY.
+            // Known unnamed types (raw dword + 12 zero bytes): → SDR_ENTRY_RAW.
+            if off.is_multiple_of(4) && off + 32 <= len && !has_named_label_inside(off, 32, ctx) {
+                let magic = read_u32_le(content, off);
+                if matches!(magic, 0x11015aa5 | 0x12015aa5 | 0xc0015aa5) {
+                    let d1 = read_u32_le(content, off + 4);
+                    let d2 = read_u32_le(content, off + 8);
+                    let d3 = read_u32_le(content, off + 12);
+                    let name_field = &content[off + 16..off + 32];
+                    let valid_name = name_field.iter().position(|&b| b == 0).is_some_and(|nul| {
+                        name_field[..nul]
+                            .iter()
+                            .all(|&b| (0x20..=0x7e).contains(&b))
+                            && name_field[nul + 1..].iter().all(|&b| b == 0)
+                    });
+                    // Unnamed: first 4 bytes are a raw value, bytes 4..16 all zero.
+                    let valid_raw = !valid_name && name_field[4..].iter().all(|&b| b == 0);
+                    if valid_name || valid_raw {
+                        let base_va = ctx.fw.offset_to_va(off);
+                        emit_inner_label_equs(
+                            &mut out,
+                            &sym_map,
+                            base_va,
+                            32,
+                            &current_sym_name,
+                            current_sym_start_va,
+                        );
+                        if valid_name {
+                            let nul = name_field.iter().position(|&b| b == 0).unwrap();
+                            let name = escape_for_nasm(&name_field[..nul]);
+                            writeln!(out, "\tSDR_ENTRY\t{magic:#010x}, {d1:#010x}, {d2:#010x}, {d3:#010x}, {name}").unwrap();
+                        } else {
+                            let val = read_u32_le(name_field, 0);
+                            writeln!(out, "\tSDR_ENTRY_RAW\t{magic:#010x}, {d1:#010x}, {d2:#010x}, {d3:#010x}, {val:#010x}").unwrap();
+                        }
+                        off += 32;
+                        continue;
+                    }
+                }
+            }
+
+            // LM80_ENTRY: 64-byte Sdrr full-sensor record (magic 0x01015aa5).
+            // Layout: dd magic; dd d1..d11; 16-byte null-padded name.
+            if off.is_multiple_of(4) && off + 64 <= len && !has_named_label_inside(off, 64, ctx) {
+                let magic = read_u32_le(content, off);
+                if magic == 0x01015aa5 {
+                    let name_field = &content[off + 48..off + 64];
+                    let valid_name = name_field.iter().position(|&b| b == 0).is_some_and(|nul| {
+                        name_field[..nul]
+                            .iter()
+                            .all(|&b| (0x20..=0x7e).contains(&b))
+                            && name_field[nul + 1..].iter().all(|&b| b == 0)
+                    });
+                    if valid_name {
+                        let base_va = ctx.fw.offset_to_va(off);
+                        emit_inner_label_equs(
+                            &mut out,
+                            &sym_map,
+                            base_va,
+                            64,
+                            &current_sym_name,
+                            current_sym_start_va,
+                        );
+                        let dwords: Vec<u32> =
+                            (1..12).map(|i| read_u32_le(content, off + i * 4)).collect();
+                        let nul = name_field.iter().position(|&b| b == 0).unwrap();
+                        let name = escape_for_nasm(&name_field[..nul]);
+                        write!(out, "\tLM80_ENTRY\t").unwrap();
+                        for d in &dwords {
+                            write!(out, "{d:#010x}, ").unwrap();
+                        }
+                        writeln!(out, "{name}").unwrap();
+                        off += 64;
+                        continue;
+                    }
                 }
             }
 
