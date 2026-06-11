@@ -14,6 +14,19 @@ use crate::x86::{
     is_conditional_branch, is_loope_or_loopne,
 };
 
+/// Instructions that never appear in compiled C code: decoding one means the
+/// scan has wandered into data.
+fn is_suspicious_mnemonic(insn: &iced_x86::Instruction) -> bool {
+    matches!(
+        insn.mnemonic(),
+        iced_x86::Mnemonic::Daa
+            | iced_x86::Mnemonic::Aas
+            | iced_x86::Mnemonic::Aaa
+            | iced_x86::Mnemonic::Aad
+            | iced_x86::Mnemonic::Aam
+    )
+}
+
 /// Upper bound on the entries scanned in one indirect jump or call table.
 /// The largest table in the MBM image has 257 entries (0x251204); the bound
 /// only stops a runaway scan through an array of VAs that is not a table.
@@ -53,6 +66,20 @@ pub fn discover_code(
 
             let insn = decode_insn_bits(&fw.content[off..], fw.offset_to_va(off), bits);
             if insn.is_invalid() || insn.len() == 0 {
+                break;
+            }
+
+            // BCD/ASCII adjust instructions and null-byte pairs (add [eax],al,
+            // opcode 0x00 0x00) never appear in compiled C code; stop rather
+            // than decode garbage data.
+            if is_suspicious_mnemonic(&insn) {
+                break;
+            }
+            if insn.len() == 2
+                && fw.content[off] == 0x00
+                && off + 1 < fw.content.len()
+                && fw.content[off + 1] == 0x00
+            {
                 break;
             }
 
@@ -393,6 +420,36 @@ pub fn discover_uncovered_code(
             let insn = decode_insn(&content[cur..], fw.offset_to_va(cur));
             if insn.is_invalid() || insn.len() == 0 {
                 break false;
+            }
+            // BCD/ASCII adjust instructions never appear in compiled C code;
+            // their presence signals garbage data being decoded as code.
+            if is_suspicious_mnemonic(&insn) {
+                break false;
+            }
+            // A conditional branch whose target is the immediately following
+            // instruction is semantically a NOP. This pattern never occurs in
+            // compiled C but does arise when a prefix byte (e.g. 0xf2 = BND)
+            // inside a data region is decoded as part of a Jcc.
+            if is_conditional_branch(&insn)
+                && let Some(target) = get_branch_target(&insn)
+            {
+                let next_va = fw.offset_to_va(cur + insn.len());
+                if target == next_va {
+                    break false;
+                }
+                // Backward branch to before the run's entry point that
+                // isn't already classified as code almost always means
+                // garbage data is being decoded. Real backward branches
+                // in compiled C either loop within the current run or
+                // merge into already-discovered code.
+                if target < fw.offset_to_va(off) {
+                    let not_known = fw
+                        .va_to_offset(target)
+                        .is_none_or(|t| t >= len || coverage[t] == 0);
+                    if not_known {
+                        break false;
+                    }
+                }
             }
             // loope/loopne with a target outside the current candidate run
             // and outside already-known code almost always means a data byte
