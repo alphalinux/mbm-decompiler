@@ -379,7 +379,6 @@ pub fn discover_uncovered_code(
         let mut cur = off;
         let mut count = 0usize;
         let mut run: Vec<(usize, usize)> = Vec::new();
-        let mut consecutive_zero_decodes = 0usize;
         let mut hit_terminator = false;
 
         let accepted = loop {
@@ -415,12 +414,7 @@ pub fn discover_uncovered_code(
             }
             if insn.len() == 2 && content[cur] == 0x00 && cur + 1 < len && content[cur + 1] == 0x00
             {
-                consecutive_zero_decodes += 1;
-                if consecutive_zero_decodes >= 3 {
-                    break false;
-                }
-            } else {
-                consecutive_zero_decodes = 0;
+                break false;
             }
             run.push((cur, insn.len()));
             count += 1;
