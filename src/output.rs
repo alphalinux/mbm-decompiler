@@ -1882,6 +1882,36 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     out
 }
 
+/// Scan an ASM string and return the set of auto-label VAs that are actually
+/// *referenced* (appear somewhere other than their own definition line).
+/// Definition lines have the form `L_0x<hex>:` at the start; all other
+/// occurrences are references.
+pub fn referenced_auto_labels(asm: &str) -> HashSet<u32> {
+    /// The leading hex digits of `s`, and the rest.
+    fn split_hex(s: &str) -> (&str, &str) {
+        s.split_at(s.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(s.len()))
+    }
+    let mut refs: HashSet<u32> = HashSet::new();
+    for line in asm.lines() {
+        // Skip definition lines: `L_0x<hex>:` (optional trailing whitespace/comment)
+        if let Some((hex, rest)) = line.trim_start().strip_prefix("L_0x").map(split_hex)
+            && !hex.is_empty()
+            && rest.starts_with(':')
+        {
+            continue;
+        }
+        // Extract every L_0x<hex> token from this line (before any `;` comment).
+        let code = line.split(';').next().unwrap_or(line);
+        for (pos, _) in code.match_indices("L_0x") {
+            let (hex, _) = split_hex(&code[pos + 4..]);
+            if let Ok(va) = u32::from_str_radix(hex, 16) {
+                refs.insert(va);
+            }
+        }
+    }
+    refs
+}
+
 /// Fast structural scan: returns the subset of `ctx.auto_labels` that would be
 /// referenced in the output. Prunes auto-labels without building the whole
 /// output string, as `build_asm_string` + `referenced_auto_labels` would.

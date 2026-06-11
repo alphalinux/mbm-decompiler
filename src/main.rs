@@ -20,7 +20,7 @@ mod x86;
 use firmware::Firmware;
 use output::{
     OutputContext, build_asm_string, collect_referenced_auto_labels, compute_auto_labels,
-    generate_output, insn_interior_labels, shadowed_code_starts,
+    generate_output, insn_interior_labels, referenced_auto_labels, shadowed_code_starts,
 };
 use x86::decode_insn_bits;
 
@@ -474,7 +474,7 @@ fn main() -> Result<()> {
     // byte span in the emitter's linear pass) because adding a label there splits
     // the instruction into db bytes and causes cascading errors.
     let shadowed = shadowed_code_starts(&base);
-    let dead_entries: HashSet<u32> = uncovered_entry_vas
+    let mut dead_entries: HashSet<u32> = uncovered_entry_vas
         .iter()
         .copied()
         .filter(|va| {
@@ -487,11 +487,56 @@ fn main() -> Result<()> {
         .collect();
     auto_labels.extend(dead_entries.iter().copied());
 
-    let asm_string = build_asm_string(&OutputContext {
+    // Post-pass: the pruning pass keeps labels matched by raw data words
+    // that are interior to another instruction's byte span (because
+    // target_is_insn_interior returns false for code_offsets entries). These
+    // produce db-splits and zero symbolic references. Fix in three steps:
+    //
+    //  1. Build a first NASM pass to find which labels ARE referenced
+    //     symbolically (e.g. by dispatch-table `dd L_0x...` entries).
+    //  2. Interior labels with no symbolic reference → remove from auto_labels
+    //     entirely (the covering instruction reassembles identically without them).
+    //  3. Boundary labels with no symbolic reference → annotate "; dead".
+    let first_asm = build_asm_string(&OutputContext {
         auto_labels: &auto_labels,
         dead_entries: &dead_entries,
         ..base
     });
+    let sym_refs = referenced_auto_labels(&first_asm);
+
+    // Step 2: drop interior labels with no symbolic reference; a must_keep
+    // one is reachable only from dead or raw-byte code.
+    let insn_map_final = discover::build_insn_map(&fw, &code_offsets, &bit16_code_offsets);
+    let mut changed = false;
+    for (&off, &len) in &insn_map_final {
+        for delta in 1..len {
+            let va = fw.offset_to_va(off + delta);
+            if !sym_refs.contains(&va) && auto_labels.remove(&va) {
+                changed = true;
+            }
+        }
+    }
+
+    // Step 3: mark unreferenced boundary labels "; dead".
+    let orphaned: HashSet<u32> = auto_labels
+        .iter()
+        .copied()
+        .filter(|va| !sym_refs.contains(va) && !dead_entries.contains(va))
+        .collect();
+    if !orphaned.is_empty() {
+        dead_entries.extend(orphaned);
+        changed = true;
+    }
+
+    let asm_string = if changed {
+        build_asm_string(&OutputContext {
+            auto_labels: &auto_labels,
+            dead_entries: &dead_entries,
+            ..base
+        })
+    } else {
+        first_asm
+    };
 
     // ── Generate output ───────────────────────────────────────────────────
     generate_output(&asm_string, &args.output, fw.base_va)?;
