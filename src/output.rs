@@ -378,6 +378,31 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out, "\tdd\t%2, %3").unwrap();
     writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
+    // DISPATCH_ENTRY: 2-dword row of dumppkt_group_dispatch_tbl {group_id, handler}.
+    writeln!(out, "%macro DISPATCH_ENTRY 2").unwrap();
+    writeln!(out, "\tdd\t%1, %2").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
+    // DBELEMENT_ENTRY: 5-dword row of dbElementLkup {id, f2, f3, f4, handler}.
+    writeln!(out, "%macro DBELEMENT_ENTRY 5").unwrap();
+    writeln!(out, "\tdd\t%1, %2, %3, %4, %5").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
+    // PCO_CMD_ENTRY: 3-dword row of PcoCmdTbl {cmd_code, handler, 0}.
+    writeln!(out, "%macro PCO_CMD_ENTRY 2").unwrap();
+    writeln!(out, "\tdd\t%1, %2, 0").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
+    // PCO_CMD_SENTINEL: all-zero terminator at end of PcoCmdTbl.
+    writeln!(out, "%macro PCO_CMD_SENTINEL 0").unwrap();
+    writeln!(out, "\tdd\t0, 0, 0").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
+    // OCP_ENTRY: 3-dword row of ocp_initialized table {type_code, 0, handler}.
+    writeln!(out, "%macro OCP_ENTRY 2").unwrap();
+    writeln!(out, "\tdd\t%1, 0, %2").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
     // BSS symbols live in RAM (outside firmware image); define as absolute equates
     // so VXSYM entries and data dd references can use their names.
     let bss_syms = (ctx.symbols.values())
@@ -743,6 +768,16 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     let w = read_u32_le(content, off);
                     ctx.fw.contains_va(w)
                 };
+            // Struct-table symbols use fixed-width macro rows; bytes that look
+            // like short strings are field values, not embedded string literals.
+            let in_struct_table = off.is_multiple_of(4)
+                && matches!(
+                    current_sym_name.as_str(),
+                    "dumppkt_group_dispatch_tbl"
+                        | "dbElementLkup"
+                        | "PcoCmdTbl"
+                        | "ocp_initialized"
+                );
             // A VA with a VxWorks symbol, auto label, or annotation label is
             // high-confidence: a short printable+NUL run there is a string
             // (e.g. facility tags FAC_SMG="SMG", FAC_PMUS="SRV", or a bare "\n"
@@ -751,7 +786,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 || ctx.annotations.labels.contains_key(&va)
                 || ctx.symbols.contains_key(&va);
             let min_str_len = if va_is_labeled { 1 } else { 4 };
-            if !looks_like_ptr {
+            if !looks_like_ptr && !in_struct_table {
                 if let Some(str_total_len) = cstring_len(content, off, min_str_len, is_db_text_byte)
                     && off + str_total_len <= len
                 {
@@ -1216,6 +1251,121 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     .unwrap();
                     last_was_diag_entry = true;
                     off += 20;
+                    continue;
+                }
+            }
+
+            // DISPATCH_ENTRY: 2-dword dispatch row {group_id, handler}.
+            if current_sym_name == "dumppkt_group_dispatch_tbl"
+                && off.is_multiple_of(4)
+                && off + 8 <= len
+                && !has_named_label_inside(off, 8, ctx)
+            {
+                let d: [u32; 2] = read_dwords(content, off);
+                if d[0] < 0x100 && ctx.fw.contains_va(d[1]) {
+                    let base_va = ctx.fw.offset_to_va(off);
+                    emit_inner_label_equs(
+                        &mut out,
+                        &sym_map,
+                        base_va,
+                        8,
+                        &current_sym_name,
+                        current_sym_start_va,
+                    );
+                    let handler = sym_map
+                        .name_for(d[1])
+                        .unwrap_or_else(|| format!("{:#010x}", d[1]));
+                    writeln!(out, "\tDISPATCH_ENTRY\t{:#010x}, {}", d[0], handler).unwrap();
+                    off += 8;
+                    continue;
+                }
+            }
+
+            // DBELEMENT_ENTRY: 5-dword element lookup row {id, f2, f3, f4, handler}.
+            if current_sym_name == "dbElementLkup"
+                && off.is_multiple_of(4)
+                && off + 20 <= len
+                && !has_named_label_inside(off, 20, ctx)
+            {
+                let d: [u32; 5] = read_dwords(content, off);
+                if d[0] <= 0x20 && d[1] <= 4 && d[2] <= 1 && d[3] <= 2 && ctx.fw.contains_va(d[4]) {
+                    let base_va = ctx.fw.offset_to_va(off);
+                    emit_inner_label_equs(
+                        &mut out,
+                        &sym_map,
+                        base_va,
+                        20,
+                        &current_sym_name,
+                        current_sym_start_va,
+                    );
+                    let handler = sym_map
+                        .name_for(d[4])
+                        .unwrap_or_else(|| format!("{:#010x}", d[4]));
+                    writeln!(
+                        out,
+                        "\tDBELEMENT_ENTRY\t{:#010x}, {:#010x}, {:#010x}, {:#010x}, {}",
+                        d[0], d[1], d[2], d[3], handler
+                    )
+                    .unwrap();
+                    off += 20;
+                    continue;
+                }
+            }
+
+            // PCO_CMD_ENTRY / PCO_CMD_SENTINEL: 3-dword PCO command table row or terminator.
+            if current_sym_name == "PcoCmdTbl"
+                && off.is_multiple_of(4)
+                && off + 12 <= len
+                && !has_named_label_inside(off, 12, ctx)
+            {
+                let d: [u32; 3] = read_dwords(content, off);
+                if d[0] == 0 && d[1] == 0 && d[2] == 0 {
+                    writeln!(out, "\tPCO_CMD_SENTINEL").unwrap();
+                    off += 12;
+                    continue;
+                }
+                if d[0] > 0x10000 && ctx.fw.contains_va(d[1]) && d[2] == 0 {
+                    let base_va = ctx.fw.offset_to_va(off);
+                    emit_inner_label_equs(
+                        &mut out,
+                        &sym_map,
+                        base_va,
+                        12,
+                        &current_sym_name,
+                        current_sym_start_va,
+                    );
+                    let handler = sym_map
+                        .name_for(d[1])
+                        .unwrap_or_else(|| format!("{:#010x}", d[1]));
+                    writeln!(out, "\tPCO_CMD_ENTRY\t{:#010x}, {}", d[0], handler).unwrap();
+                    off += 12;
+                    continue;
+                }
+            }
+
+            // OCP_ENTRY: 3-dword OCP type dispatch row {type_code, 0, handler}.
+            if current_sym_name == "ocp_initialized"
+                && off.is_multiple_of(4)
+                && off + 12 <= len
+                && !has_named_label_inside(off, 12, ctx)
+            {
+                let d: [u32; 3] = read_dwords(content, off);
+                if d[0] >> 24 == 0x02 && d[1] == 0 && ctx.fw.contains_va(d[2]) {
+                    let base_va = ctx.fw.offset_to_va(off);
+                    emit_inner_label_equs(
+                        &mut out,
+                        &sym_map,
+                        base_va,
+                        12,
+                        &current_sym_name,
+                        current_sym_start_va,
+                    );
+                    let type_code = format!("{:#010x}", d[0]);
+                    let handler = sym_map
+                        .name_for(d[2])
+                        .unwrap_or_else(|| format!("{:#010x}", d[2]));
+                    writeln!(out, "\tOCP_ENTRY\t{}, {}", type_code, handler).unwrap();
+                    off += 12;
                     continue;
                 }
             }
