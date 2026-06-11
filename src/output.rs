@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 
 use crate::annotations::Annotations;
 use crate::discover::{build_insn_map, jump_table_base, padding_nop_len};
-use crate::firmware::{Firmware, cstring_len, is_db_text_byte, is_str_byte};
+use crate::firmware::{Firmware, cstring_len, is_db_text_byte, is_str_byte, text_run_len};
 use crate::format::{
     SymbolMap, escape_for_nasm, format_data_word, format_instruction, label_for_va, sanitize_sym,
 };
@@ -713,24 +713,36 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             let min_str_len = if va_is_labeled { 1 } else { 4 };
             if !looks_like_ptr {
                 if let Some(str_total_len) = cstring_len(content, off, min_str_len, is_db_text_byte)
+                    && off + str_total_len <= len
                 {
-                    if off + str_total_len <= len {
-                        // Find first interior label that should split this string.
-                        let base_va = ctx.fw.offset_to_va(off);
-                        let split =
-                            (1..str_total_len as u32).find(|&k| sym_map.is_known_va(base_va + k));
-                        if let Some(k) = split {
-                            // Emit bytes up to the split label without a NUL terminator.
-                            let s = escape_for_nasm(&content[off..off + k as usize]);
-                            writeln!(out, "\tdb\t{s}").unwrap();
-                            off += k as usize;
-                        } else {
-                            let s = escape_for_nasm(&content[off..off + str_total_len - 1]);
-                            writeln!(out, "\tdb\t{s}, 0").unwrap();
-                            off += str_total_len;
-                        }
-                        continue;
+                    // Find first interior label that should split this string.
+                    let base_va = ctx.fw.offset_to_va(off);
+                    let split =
+                        (1..str_total_len as u32).find(|&k| sym_map.is_known_va(base_va + k));
+                    if let Some(k) = split {
+                        // Emit bytes up to the split label without a NUL terminator.
+                        let s = escape_for_nasm(&content[off..off + k as usize]);
+                        writeln!(out, "\tdb\t{s}").unwrap();
+                        off += k as usize;
+                    } else {
+                        let s = escape_for_nasm(&content[off..off + str_total_len - 1]);
+                        writeln!(out, "\tdb\t{s}, 0").unwrap();
+                        off += str_total_len;
                     }
+                    continue;
+                }
+                // Non-NUL-terminated string: emit as a bare db string when the
+                // printable run is long enough to be unambiguously a string.
+                // Minimum 12 chars to keep false-positive risk low.
+                let str_len = text_run_len(content, off, is_db_text_byte);
+                if str_len >= 12 {
+                    let base_va = ctx.fw.offset_to_va(off);
+                    let split = (1..str_len as u32).find(|&k| sym_map.is_known_va(base_va + k));
+                    let emit_len = split.map(|k| k as usize).unwrap_or(str_len);
+                    let s = escape_for_nasm(&content[off..off + emit_len]);
+                    writeln!(out, "\tdb\t{s}").unwrap();
+                    off += emit_len;
+                    continue;
                 }
             }
 
