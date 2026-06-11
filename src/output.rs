@@ -35,6 +35,10 @@ pub struct OutputContext<'a> {
     /// `; dead` suffix so check_classification.py can distinguish intentional
     /// unreachable entries from real dead-label bugs.
     pub dead_entries: &'a HashSet<u32>,
+    /// When true, omit NASM encoding hints (strict, nosplit, byte/dword 0+)
+    /// and always emit instructions as text rather than raw bytes.
+    /// Output is more readable but not bit-identical on reassembly.
+    pub loose_encoding: bool,
 }
 
 fn bits_for(off: usize, bit16: &BTreeSet<usize>) -> u32 {
@@ -606,7 +610,8 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                             continue;
                         }
                     }
-                    let formatted = format_instruction(&insn, &sym_map, slice, bits);
+                    let formatted =
+                        format_instruction(&insn, &sym_map, slice, bits, ctx.loose_encoding);
                     let raw_hex: String = slice
                         .iter()
                         .map(|b| format!("{b:02x}"))
@@ -615,11 +620,14 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     // If a branch/call target has no label, NASM emits an
                     // R_386_PC8/PC32 relocation against the NULL symbol, which
                     // the linker cannot resolve. Force raw bytes in that case.
-                    let force_raw = (insn.mnemonic() == iced_x86::Mnemonic::Jmp
-                        || is_conditional_branch(&insn)
-                        || is_call(&insn))
+                    let force_raw = !ctx.loose_encoding
+                        && (insn.mnemonic() == iced_x86::Mnemonic::Jmp
+                            || is_conditional_branch(&insn)
+                            || is_call(&insn))
                         && get_branch_target(&insn).is_some_and(|t| sym_map.name_for(t).is_none());
-                    if !force_raw && nasm_re_encodes_identically(slice, va, bits) {
+                    if ctx.loose_encoding
+                        || (!force_raw && nasm_re_encodes_identically(slice, va, bits))
+                    {
                         // Align the hex comment at tab-stop column 56.
                         // Compute visual column by simulating 8-stop tab expansion.
                         let vis: usize = formatted.chars().fold(0, |col, c| {

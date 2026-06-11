@@ -93,7 +93,7 @@ pub fn sanitize_sym(name: &str) -> String {
 /// - mod=10 disp32=0 (displ_size=4, disp=0, base present): insert `dword 0+`
 ///   so NASM keeps the 6-byte mod=10 form. Skip base=None; that is absolute
 ///   [disp32] addressing (mod=00 rm=5), not a zero-displaced register ref.
-fn format_with_nasm(bytes: &[u8], va: u64, bits: u32) -> String {
+fn format_with_nasm(bytes: &[u8], va: u64, bits: u32, loose: bool) -> String {
     let mut decoder = Decoder::with_ip(bits, bytes, va, DecoderOptions::NONE);
     let insn = decoder.decode();
     let mut formatter = NasmFormatter::new();
@@ -105,38 +105,34 @@ fn format_with_nasm(bytes: &[u8], va: u64, bits: u32) -> String {
     let mut output = String::new();
     formatter.format(&insn, &mut output);
 
-    if let Some(hint) = mem_operand_hint(&insn) {
-        output = output.replacen('[', &format!("[{hint}"), 1);
-    }
+    if !loose {
+        if let Some(hint) = mem_operand_hint(&insn) {
+            output = output.replacen('[', &format!("[{hint}"), 1);
+        }
 
-    // NASM 3.x ignores the `near` keyword for conditional branches and `jmp`
-    // when the target is within short-branch range, silently using the 2-byte
-    // (`75 xx` / `eb xx`) form instead. `strict near` forces the 6/5-byte
-    // form regardless of distance.
-    if output.contains(" near ") {
-        output = output.replace(" near ", " strict near ");
-    }
+        // NASM uses the short form of a `near` Jcc or jmp whose target is in
+        // range; `strict near` keeps the original rel32 encoding.
+        if output.contains(" near ") {
+            output = output.replace(" near ", " strict near ");
+        }
 
-    // `jmp near` (opcode 0xe9): NasmFormatter omits the `near` keyword entirely
-    // (unlike conditional branches which get `near`). Without a size hint,
-    // NASM selects short (0xeb) when the target is within ±127 bytes.
-    // Force `strict near` so NASM always emits the 5-byte 0xe9 form.
-    if bytes.len() >= 5 && bytes[0] == 0xe9 && output.starts_with("jmp ") {
-        output = format!("jmp strict near {}", &output["jmp ".len()..]);
-    }
+        // NasmFormatter omits `near` on e9 jmp, so add it here.
+        if bytes.len() >= 5 && bytes[0] == 0xe9 && output.starts_with("jmp ") {
+            output = format!("jmp strict near {}", &output["jmp ".len()..]);
+        }
 
-    // In 16-bit mode, a leading 67h (a32) prefix on a non-memory instruction is
-    // redundant but must be reproduced for bit-identical output. NasmFormatter
-    // drops it (there is no memory operand to hint at 32-bit addressing), so
-    // prepend `a32` explicitly. Skip memory instructions: for those the 67h is
-    // meaningful and NasmFormatter already handles the address-size change; NASM
-    // would also reorder the segment-override byte, making the output non-identical.
-    if bits == 16 {
-        let single_67 = bytes.len() >= 2 && bytes[0] == 0x67 && bytes[1] != 0x67;
-        if single_67 && !output.contains("a32") {
-            let has_mem = (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory);
-            if !has_mem {
-                output = format!("a32 {output}");
+        // A lone 67h on a 16-bit instruction without a memory operand is
+        // redundant and NasmFormatter drops it; emit `a32` to keep the byte.
+        // With a memory operand NasmFormatter already emits the address-size
+        // change, and a forced a32 would make NASM reorder the segment
+        // override.
+        if bits == 16 {
+            let single_67 = bytes.len() >= 2 && bytes[0] == 0x67 && bytes[1] != 0x67;
+            if single_67 && !output.contains("a32") {
+                let has_mem = (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory);
+                if !has_mem {
+                    output = format!("a32 {output}");
+                }
             }
         }
     }
@@ -149,8 +145,14 @@ fn format_with_nasm(bytes: &[u8], va: u64, bits: u32) -> String {
 /// Branch/call targets and firmware VA references are replaced with label names
 /// where known. Branch size hints (`short`/`near`) come from NasmFormatter
 /// and are preserved in the output so NASM assembles the original encoding.
-pub fn format_instruction(insn: &Instruction, sym: &SymbolMap, bytes: &[u8], bits: u32) -> String {
-    let nasm_text = format_with_nasm(bytes, insn.ip(), bits);
+pub fn format_instruction(
+    insn: &Instruction,
+    sym: &SymbolMap,
+    bytes: &[u8],
+    bits: u32,
+    loose: bool,
+) -> String {
+    let nasm_text = format_with_nasm(bytes, insn.ip(), bits, loose);
 
     let is_jmp = insn.mnemonic() == Mnemonic::Jmp;
     let is_cond = is_conditional_branch(insn);

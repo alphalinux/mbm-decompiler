@@ -38,6 +38,12 @@ struct Args {
     /// Directory containing annotation JSON files
     #[arg(short, long, default_value = "annotations")]
     annotations: PathBuf,
+
+    /// Emit readable instructions without bit-identical encoding hints
+    /// (no strict/nosplit/byte-0+/dword-0+, raw bytes become mnemonics).
+    /// Output will not reassemble to the original binary.
+    #[arg(long)]
+    loose: bool,
 }
 
 fn main() -> Result<()> {
@@ -357,6 +363,7 @@ fn main() -> Result<()> {
         annotations: &annotations,
         auto_labels: &empty_labels,
         dead_entries: &empty_dead,
+        loose_encoding: args.loose,
     };
     let (bootstrap_labels, _) = compute_auto_labels(&bootstrap_ctx);
     for &va in &bootstrap_labels {
@@ -414,6 +421,7 @@ fn main() -> Result<()> {
         annotations: &annotations,
         auto_labels: &empty_labels,
         dead_entries: &empty_dead,
+        loose_encoding: args.loose,
     };
     // Recompute auto-labels and must_keep with the FINAL code_offsets (after
     // fill_padding_gaps). The bootstrap pass above ran before alignment-NOP
