@@ -13,7 +13,7 @@ exact offset and byte length, then flags likely code-vs-data misclassifications:
   str-no-label     ASCII string in data with no label at its start
   suspicious-loop  loopne/loopnz to a forward target (nearly always a misclassified data byte)
   imm-only-ptr-to-code  string-shaped code symbol referenced only as a data pointer
-  suspicious-insn  aaa/aad/aam/aas/daa or add [eax],al: instructions absent from this firmware
+  suspicious-insn  aaa/aad/aam/aas/daa/das/enter/into or add [eax],al: instructions absent from this firmware
 
 Usage:
   check_classification.py NASM [--base 0xADDR] [--list FILE] [--pedantic]
@@ -664,10 +664,14 @@ for u in units:
 # essentially never produced by a C compiler; they are a data byte 0xe0 misread
 # as an instruction. Backward loopne/loopnz are legitimate polling loops, and
 # loop/loope (0xe2/0xe1) are not flagged.
-# aaa/aad/aam/aas/daa: BCD/ASCII adjust instructions absent from this firmware.
+# aaa/aad/aam/aas/daa/das: BCD/ASCII adjust instructions absent from this firmware.
+# enter: stack-frame setup instruction not emitted by the Diab compiler.
+# into: interrupt-on-overflow (0xce) absent from this firmware.
 # add [eax],al: opcode 00 00: zero-filled data region misread as code.
 _LOOP_SUSP_RE = re.compile(r"^loopn[ez]\s+(L_0x[0-9a-fA-F]+)\b", re.I)
-_SUSP_INSN_RE = re.compile(r"^(aaa|aad|aam|aas|daa|add\s+\[eax\]\s*,\s*al)\b", re.I)
+_SUSP_INSN_RE = re.compile(
+    r"^(aaa|aad|aam|aas|daa|das|enter|into|add\s+\[eax\]\s*,\s*al)\b", re.I
+)
 for u in real:
     if u["kind"] not in ("insn", "insn_db"):
         continue

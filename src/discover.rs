@@ -20,10 +20,13 @@ fn is_suspicious_mnemonic(insn: &iced_x86::Instruction) -> bool {
     matches!(
         insn.mnemonic(),
         iced_x86::Mnemonic::Daa
+            | iced_x86::Mnemonic::Das
             | iced_x86::Mnemonic::Aas
             | iced_x86::Mnemonic::Aaa
             | iced_x86::Mnemonic::Aad
             | iced_x86::Mnemonic::Aam
+            | iced_x86::Mnemonic::Enter
+            | iced_x86::Mnemonic::Into
     )
 }
 
@@ -69,9 +72,9 @@ pub fn discover_code(
                 break;
             }
 
-            // BCD/ASCII adjust instructions and null-byte pairs (add [eax],al,
-            // opcode 0x00 0x00) never appear in compiled C code; stop rather
-            // than decode garbage data.
+            // BCD/ASCII adjust instructions, enter, into, and null-byte pairs
+            // (add [eax],al, opcode 0x00 0x00) never appear in compiled C
+            // code; stop rather than decode garbage data.
             if is_suspicious_mnemonic(&insn) {
                 break;
             }
@@ -421,8 +424,9 @@ pub fn discover_uncovered_code(
             if insn.is_invalid() || insn.len() == 0 {
                 break false;
             }
-            // BCD/ASCII adjust instructions never appear in compiled C code;
-            // their presence signals garbage data being decoded as code.
+            // BCD/ASCII adjust instructions, enter, and into never appear in
+            // compiled C code; their presence signals garbage data being
+            // decoded as code.
             if is_suspicious_mnemonic(&insn) {
                 break false;
             }
