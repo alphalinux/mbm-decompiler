@@ -906,12 +906,16 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // false positives from short byte coincidences.
             // Suppress C-string detection when the 4 bytes at this aligned offset
             // form a valid firmware VA; those are function/data pointers, not strings.
+            // Only applies when the VA is actually labeled; unlabeled VA-shaped values
+            // (e.g. instruction-interior targets suppressed by collect_data_pointer_targets)
+            // are not real pointers and should not block cstring emission.
             let looks_like_ptr = off.is_multiple_of(4)
                 && off + 4 <= len
                 && !has_label_inside(off, 4, ctx, &sym_map)
                 && {
                     let w = read_u32_le(content, off);
                     ctx.fw.contains_va(w)
+                        && (sym_map.auto_labels.contains(&w) || ctx.symbols.contains_key(&w))
                 };
             // Struct-table symbols use fixed-width macro rows; bytes that look
             // like short strings are field values, not embedded string literals.
