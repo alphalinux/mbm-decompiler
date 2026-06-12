@@ -2519,7 +2519,10 @@ fn collect_data_pointer_targets(
                 // Also suppress if the source bytes are inside a string literal
                 // (e.g. "%8s  \0" contains bytes 73 20 20 00 = VA 0x00202073).
                 let src_in_string = target_is_string_interior(content, &is_code, off);
-                let suppress = src_in_string || is_interior_target(ctx, &is_code, word);
+                let suppress = src_in_string
+                    || ctx.fw.va_to_offset(word).is_some_and(|t_off| {
+                        target_is_insn_interior(content, ctx.fw, ctx.code_offsets, &is_code, t_off)
+                    });
                 if !suppress && !sym_map.is_known_va(word) {
                     targets.insert(word);
                 }
