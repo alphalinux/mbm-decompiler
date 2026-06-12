@@ -2058,18 +2058,9 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     let auto = ctx.auto_labels;
     let mut refs: HashSet<u32> = HashSet::new();
 
-    // Return true if `va` is an instruction-interior or string-interior false
-    // positive. Branch targets reach auto_labels without the interior checks;
-    // don't count them as references.
-    let is_suppressed = |va: u32| -> bool {
-        ctx.fw
-            .va_to_offset(va)
-            .map(|t_off| {
-                target_is_string_interior(content, &is_code, t_off)
-                    || target_is_insn_interior(content, ctx.fw, ctx.code_offsets, &is_code, t_off)
-            })
-            .unwrap_or(false)
-    };
+    // Branch targets reach auto_labels without the interior checks; don't
+    // count interior false positives as references.
+    let is_suppressed = |va| is_interior_target(ctx, &is_code, va);
 
     // Code instructions: branch targets, VA immediates, absolute mem-refs.
     for (&off, &ilen) in &insn_map {
@@ -2413,6 +2404,7 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
     let content = &ctx.fw.content;
     let is_code = build_is_code_bitmap(ctx);
     let shadowed = shadowed_code_starts(ctx);
+    let is_fw_va = |v| ctx.fw.contains_va(v);
     let mut targets = HashSet::new();
 
     for &off in ctx.code_offsets {
@@ -2431,112 +2423,74 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
             continue;
         }
 
-        if insn.mnemonic() == iced_x86::Mnemonic::Jmp
-            || is_conditional_branch(&insn)
-            || is_call(&insn)
-        {
+        let is_jmp_or_call = insn.mnemonic() == iced_x86::Mnemonic::Jmp || is_call(&insn);
+        if is_jmp_or_call || is_conditional_branch(&insn) {
             if let Some(target) = get_branch_target(&insn) {
-                if ctx.fw.contains_va(target) && !sym_map.is_known_va(target) {
+                if is_fw_va(target) && !sym_map.is_known_va(target) {
                     targets.insert(target);
                 }
-            } else {
-                // Indirect branch (e.g. `jmp [eax*4 + table]`): label the base.
-                if let Some(target) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v))
-                    && !sym_map.is_known_va(target)
-                {
-                    targets.insert(target);
-                }
-                // For `jmp/call dword [reg*4 + base]` dispatch tables, also label
-                // each entry in the table. The table may be misaligned (base not a
-                // multiple of 4), so collect_data_pointer_targets (4-byte-aligned
-                // scan) misses the entries entirely. Mirror the same scan BFS
-                // performs in discover_code so labels are generated for all targets.
-                // Applies to both `jmp` switch tables and `call [cs:reg*4+base]`
-                // function dispatch tables (segment override is transparent in flat
-                // 32-bit memory model).
-                if (insn.mnemonic() == iced_x86::Mnemonic::Jmp || is_call(&insn))
-                    && let Some(base_va) = jump_table_base(&insn)
-                    && let Some(mut tbl_off) = ctx.fw.va_to_offset(base_va)
-                {
-                    while tbl_off + 4 <= content.len() {
-                        let entry = read_u32_le(content, tbl_off);
-                        if !ctx.fw.contains_va(entry) {
-                            break;
-                        }
-                        let suppress = ctx
-                            .fw
-                            .va_to_offset(entry)
-                            .map(|t_off| {
-                                target_is_string_interior(content, &is_code, t_off)
-                                    || target_is_insn_interior(
-                                        content,
-                                        ctx.fw,
-                                        ctx.code_offsets,
-                                        &is_code,
-                                        t_off,
-                                    )
-                            })
-                            .unwrap_or(false);
-                        if !suppress && !sym_map.is_known_va(entry) {
-                            targets.insert(entry);
-                        }
-                        tbl_off += 4;
+                continue;
+            }
+            // Indirect branch (e.g. `jmp [eax*4 + table]`): label the base.
+            if let Some(target) = find_absolute_mem_ref(&insn, is_fw_va)
+                && !sym_map.is_known_va(target)
+            {
+                targets.insert(target);
+            }
+            // For `jmp/call dword [reg*4 + base]` dispatch tables, also label
+            // each entry in the table. The table may be misaligned (base not a
+            // multiple of 4), so collect_data_pointer_targets (4-byte-aligned
+            // scan) misses the entries entirely. Mirror the same scan BFS
+            // performs in discover_code so labels are generated for all targets.
+            // Applies to both `jmp` switch tables and `call [cs:reg*4+base]`
+            // function dispatch tables (segment override is transparent in flat
+            // 32-bit memory model).
+            if is_jmp_or_call
+                && let Some(base_va) = jump_table_base(&insn)
+                && let Some(tbl_off) = ctx.fw.va_to_offset(base_va)
+            {
+                let entries = content[tbl_off..]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| u32::from_le_bytes(*w))
+                    .take_while(|&e| is_fw_va(e));
+                for entry in entries {
+                    if !is_interior_target(ctx, &is_code, entry) && !sym_map.is_known_va(entry) {
+                        targets.insert(entry);
                     }
                 }
             }
-        } else {
-            // Non-branch: label any firmware VA used as an immediate or memory ref.
-            // xor/and/or reg,imm32 use immediates as bit-masks, never as pointers.
-            // All other instructions (including mov reg,imm32) use the string-interior
-            // filter below to suppress numeric constants that coincidentally fall in
-            // the firmware VA range (e.g. arithmetic operands inside string data).
-            if !is_bitop_reg_imm(&insn)
-                && let Some(target) = find_va_immediate(&insn, |v| ctx.fw.contains_va(v))
-                && !sym_map.is_known_va(target)
-            {
-                let suppress = ctx
-                    .fw
-                    .va_to_offset(target)
-                    .map(|t_off| {
-                        target_is_string_interior(content, &is_code, t_off)
-                            || target_is_insn_interior(
-                                content,
-                                ctx.fw,
-                                ctx.code_offsets,
-                                &is_code,
-                                t_off,
-                            )
-                    })
-                    .unwrap_or(false);
-                if !suppress {
-                    targets.insert(target);
-                }
-            }
-            if let Some(target) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v))
-                && !sym_map.is_known_va(target)
-            {
-                let suppress = ctx
-                    .fw
-                    .va_to_offset(target)
-                    .map(|t_off| {
-                        target_is_string_interior(content, &is_code, t_off)
-                            || target_is_insn_interior(
-                                content,
-                                ctx.fw,
-                                ctx.code_offsets,
-                                &is_code,
-                                t_off,
-                            )
-                    })
-                    .unwrap_or(false);
-                if !suppress {
-                    targets.insert(target);
-                }
+            continue;
+        }
+
+        // Non-branch: label any firmware VA used as an immediate or memory ref.
+        // xor/and/or reg,imm32 use immediates as bit-masks, never as pointers.
+        // All other instructions (including mov reg,imm32) use the string-interior
+        // filter below to suppress numeric constants that coincidentally fall in
+        // the firmware VA range (e.g. arithmetic operands inside string data).
+        let imm = (!is_bitop_reg_imm(&insn))
+            .then(|| find_va_immediate(&insn, is_fw_va))
+            .flatten();
+        let mem = find_absolute_mem_ref(&insn, is_fw_va);
+        for target in [imm, mem].into_iter().flatten() {
+            if !sym_map.is_known_va(target) && !is_interior_target(ctx, &is_code, target) {
+                targets.insert(target);
             }
         }
     }
 
     targets
+}
+
+/// True if `va` lands inside a C string or inside a recognized instruction,
+/// so a reference to it is a coincidental value rather than a real target.
+fn is_interior_target(ctx: &OutputContext, is_code: &[bool], va: u32) -> bool {
+    let content = &ctx.fw.content;
+    ctx.fw.va_to_offset(va).is_some_and(|t_off| {
+        target_is_string_interior(content, is_code, t_off)
+            || target_is_insn_interior(content, ctx.fw, ctx.code_offsets, is_code, t_off)
+    })
 }
 
 /// Walk all data (non-code) 4-byte-aligned offsets; for each word that is a
@@ -2565,22 +2519,8 @@ fn collect_data_pointer_targets(
                 // Also suppress if the source bytes are inside a string literal
                 // (e.g. "%8s  \0" contains bytes 73 20 20 00 = VA 0x00202073).
                 let src_in_string = target_is_string_interior(content, &is_code, off);
-                let suppress = src_in_string
-                    || ctx
-                        .fw
-                        .va_to_offset(word)
-                        .map(|t_off| {
-                            target_is_string_interior(content, &is_code, t_off)
-                                || target_is_insn_interior(
-                                    content,
-                                    ctx.fw,
-                                    ctx.code_offsets,
-                                    &is_code,
-                                    t_off,
-                                )
-                        })
-                        .unwrap_or(false);
-                if !suppress && !sym_map.is_known_va(word) && !targets.contains(&word) {
+                let suppress = src_in_string || is_interior_target(ctx, &is_code, word);
+                if !suppress && !sym_map.is_known_va(word) {
                     targets.insert(word);
                 }
             } else {
@@ -2688,12 +2628,9 @@ pub fn insn_interior_labels(ctx: &OutputContext) -> HashSet<u32> {
         .iter()
         .copied()
         .filter(|&va| {
-            ctx.fw
-                .va_to_offset(va)
-                .map(|t_off| {
-                    target_is_insn_interior(content, ctx.fw, ctx.code_offsets, &is_code, t_off)
-                })
-                .unwrap_or(false)
+            ctx.fw.va_to_offset(va).is_some_and(|t_off| {
+                target_is_insn_interior(content, ctx.fw, ctx.code_offsets, &is_code, t_off)
+            })
         })
         .collect()
 }
