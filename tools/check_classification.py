@@ -274,8 +274,11 @@ def hex_after_semi(s):
     if j >= 0:
         k = c.find("]", j)
         c = c[j + 1 : k] if k > j else c[j + 1 :]
+    # Stop at the first token that is not a hex byte, such as a CSR name.
+    toks = c.split()
+    n = next((i for i, t in enumerate(toks) if len(t) != 2), len(toks))
     try:
-        return bytes.fromhex(c)
+        return bytes.fromhex(" ".join(toks[:n]))
     except ValueError:
         return b""
 

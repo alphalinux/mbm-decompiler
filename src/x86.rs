@@ -721,28 +721,26 @@ pub fn find_va_immediate(insn: &Instruction, is_firmware_va: impl Fn(u32) -> boo
     {
         return None;
     }
-    for i in 0..insn.op_count() {
-        match insn.op_kind(i) {
-            OpKind::Immediate8
-            | OpKind::Immediate16
-            | OpKind::Immediate32
-            | OpKind::Immediate64
-            | OpKind::Immediate8to16
-            | OpKind::Immediate8to32
-            | OpKind::Immediate8to64
-            | OpKind::Immediate32to64 => {
-                let v = insn.immediate(i);
-                if v <= u32::MAX as u64 {
-                    let va = v as u32;
-                    if is_firmware_va(va) {
-                        return Some(va);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    immediates(insn).find(|&v| is_firmware_va(v))
+}
+
+/// The immediate operands of `insn` that fit in 32 bits.
+pub fn immediates(insn: &Instruction) -> impl Iterator<Item = u32> + '_ {
+    (0..insn.op_count())
+        .filter(|&i| {
+            matches!(
+                insn.op_kind(i),
+                OpKind::Immediate8
+                    | OpKind::Immediate16
+                    | OpKind::Immediate32
+                    | OpKind::Immediate64
+                    | OpKind::Immediate8to16
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32to64
+            )
+        })
+        .filter_map(|i| u32::try_from(insn.immediate(i)).ok())
 }
 
 /// Returns the displacement of any memory operand whose value is a firmware VA.

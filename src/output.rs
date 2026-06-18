@@ -697,6 +697,12 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         .map(|b| format!("{b:02x}"))
                         .collect::<Vec<_>>()
                         .join(" ");
+                    // Name a known EV7 CSR offset immediate after the bytes,
+                    // where tools/check_classification.py stops reading hex.
+                    let raw_hex = match crate::csr::csr_immediate_name(&insn) {
+                        Some(name) => format!("{raw_hex}  {name}"),
+                        None => raw_hex,
+                    };
                     // If a branch/call target has no label, NASM emits an
                     // R_386_PC8/PC32 relocation against the NULL symbol, which
                     // the linker cannot resolve. Force raw bytes in that case.

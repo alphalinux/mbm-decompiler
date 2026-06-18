@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 mod annotations;
+mod csr;
 mod discover;
 mod firmware;
 mod format;
