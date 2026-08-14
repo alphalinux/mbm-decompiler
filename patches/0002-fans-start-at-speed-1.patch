@@ -1,0 +1,28 @@
+Start the fans at speed 1 instead of maximum
+
+env_InitFanSpeed asks for env_GetNumOfFanSpeeds() - 1, the highest speed
+index, so every power-on runs the fans flat out until they are lowered by
+hand (envmon fans set 0 1). Forcing the returned count to 2 makes the
+following "dec ax" produce 1.
+
+The replacement is 5 bytes for 5, so nothing moves; growing anything in
+this image bricks the MBM. Only this call site changes;
+env_GetNumOfFanSpeeds still serves its five other callers.
+
+Thermal safety is untouched: envmon_fanVsTemp is a closed loop that ramps
+speed up while a zone is over its per-speed threshold and back down when
+it cools, and envmon_maxAllFans still forces maximum on over-temperature,
+fan failure and chassis intrusion. env_InitFanSpeed is reached only from
+env_PowerDrawer, so only the power-on default changes.
+
+--- a/output/firmware.nasm
++++ b/output/firmware.nasm
+@@ -99152,7 +99152,7 @@
+ 	jne	short L_0x0015c05d			; 75 27
+ 	movzx	ebx,si					; 0f b7 de
+ 	push	ebx					; 53
+-	call	env_GetNumOfFanSpeeds			; e8 31 c5 ff ff
++	mov	eax,2					; PATCH: start the fans at speed 1 by forcing the fan speed count to 2.
+ 	add	esp,4					; 83 c4 04
+ 	dec	ax					; 66 48
+ 	and	eax,0xffff				; 25 ff ff 00 00
