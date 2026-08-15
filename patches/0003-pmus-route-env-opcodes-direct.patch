@@ -1,0 +1,51 @@
+Route the MBM's environment opcodes through pmus_direct
+
+pmus_forward sends the request on to the destination in the incoming
+packet, with the MBM as source. A request addressed to the PMUS itself
+(10.253.0.1) therefore goes back to the PMUS and loops in the
+dispatcher: GetFanRpm (0x0903) never answers.
+
+pmus_direct sets source and destination to get_mbm_addr() (10.0.0.1),
+which reaches envgrp_task (registered for 0x0901-0x09ff). Switch the
+opcodes only the MBM serves: 0x0903-0x0906, 0x0908, 0x090D and 0x090E.
+Fan control is on the recovery path, and it should not depend on the
+client picking the right destination.
+
+These stay forwarded:
+
+- 0x0901 (GetVoltage) and 0x0902 (GetTemperature), which both micros
+  answer. Destination 10.0.0.1 gets the MBM and backplane rails and the
+  board temperatures; 10.0.1.0 gets the CMM's DUO rails (EV7 core, Term,
+  RIMM, CMM) and the per-CPU temperatures, which is how
+  `show power -detail` obtains them. pmus_direct would pin both to the
+  MBM. A client must still never send them to the PMUS, or they loop as
+  above.
+- 0x090A-0x090C: envgrp_task answers them with result 5 (unsupported).
+- The duplicate 0x0903 row: lkup_cmd stops at the first match, so it is
+  never reached. 0004 reuses it.
+
+--- a/output/firmware.nasm
++++ b/output/firmware.nasm
+@@ -498530,15 +498530,15 @@
+ 	PMUS_ENTRY	0x00020502, pmus_forward
+ 	PMUS_ENTRY	0x00020901, pmus_forward
+ 	PMUS_ENTRY	0x00020902, pmus_forward
++	PMUS_ENTRY	0x00010903, pmus_direct	; PATCH: route 0x0903 direct to the MBM.
+ 	PMUS_ENTRY	0x00020903, pmus_forward
+-	PMUS_ENTRY	0x00020903, pmus_forward
+-	PMUS_ENTRY	0x00020908, pmus_forward
+-	PMUS_ENTRY	0x0002090e, pmus_forward
++	PMUS_ENTRY	0x00010908, pmus_direct	; PATCH: route 0x0908 direct to the MBM.
++	PMUS_ENTRY	0x0001090e, pmus_direct	; PATCH: route 0x090E direct to the MBM.
+ 	PMUS_ENTRY	0x0002090c, pmus_forward
+-	PMUS_ENTRY	0x0002090d, pmus_forward
+-	PMUS_ENTRY	0x00020904, pmus_forward
+-	PMUS_ENTRY	0x00020905, pmus_forward
+-	PMUS_ENTRY	0x00020906, pmus_forward
++	PMUS_ENTRY	0x0001090d, pmus_direct	; PATCH: route 0x090D direct to the MBM.
++	PMUS_ENTRY	0x00010904, pmus_direct	; PATCH: route 0x0904 direct to the MBM.
++	PMUS_ENTRY	0x00010905, pmus_direct	; PATCH: route 0x0905 direct to the MBM.
++	PMUS_ENTRY	0x00010906, pmus_direct	; PATCH: route 0x0906 direct to the MBM.
+ 	PMUS_ENTRY	0x0002090a, pmus_forward
+ 	PMUS_ENTRY	0x0002090b, pmus_forward
+ 	PMUS_ENTRY	0x00020a01, pmus_forward
