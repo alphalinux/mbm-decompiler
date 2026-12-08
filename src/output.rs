@@ -28,6 +28,7 @@ pub struct OutputContext<'a> {
     pub code_offsets: &'a BTreeSet<usize>,
     pub annotations: &'a Annotations,
     pub cs: &'a Capstone,
+    pub auto_labels: &'a BTreeSet<u32>,
 }
 
 /// Generate all output files into `out_dir`.
@@ -142,23 +143,10 @@ fn emit_equ_block(out: &mut String, heading: &str, syms: Vec<(u32, &str)>) {
 fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     let mut out = String::with_capacity(64 * 1024 * 1024);
 
-    // Bootstrap with an empty auto_labels set to collect branch targets.
-    let bootstrap_map = SymbolMap {
-        by_va: ctx.symbols,
-        labels: &ctx.annotations.labels,
-        auto_labels: &BTreeSet::new(),
-        name_strings: ctx.name_strings,
-    };
-    let mut auto_labels = collect_branch_targets(ctx, &bootstrap_map);
-    // Also label firmware VAs that appear as .long values in data regions
-    // (function pointer tables, vtable entries, etc.) but have no symbol or
-    // branch-target label yet.
-    collect_data_pointer_targets(ctx, &bootstrap_map, &mut auto_labels);
-
     let sym_map = SymbolMap {
         by_va: ctx.symbols,
         labels: &ctx.annotations.labels,
-        auto_labels: &auto_labels,
+        auto_labels: ctx.auto_labels,
         name_strings: ctx.name_strings,
     };
 
@@ -824,6 +812,22 @@ fn collect_data_pointer_targets(
         }
         off += 4;
     }
+}
+
+/// Compute the full set of firmware VAs that need auto-generated labels.
+/// Combines branch/call/immediate targets from code and data-pointer targets
+/// from data regions. Use with an `OutputContext` whose `auto_labels` is
+/// pre-set to an empty set (bootstrap call).
+pub fn compute_auto_labels(ctx: &OutputContext) -> BTreeSet<u32> {
+    let bootstrap_map = SymbolMap {
+        by_va: ctx.symbols,
+        labels: &ctx.annotations.labels,
+        auto_labels: &BTreeSet::new(),
+        name_strings: ctx.name_strings,
+    };
+    let mut labels = collect_branch_targets(ctx, &bootstrap_map);
+    collect_data_pointer_targets(ctx, &bootstrap_map, &mut labels);
+    labels
 }
 
 /// Walk all code offsets and build a reverse call map:

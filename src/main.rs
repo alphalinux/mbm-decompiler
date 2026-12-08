@@ -17,7 +17,7 @@ mod vxworks;
 mod x86;
 
 use firmware::Firmware;
-use output::{OutputContext, generate_output};
+use output::{OutputContext, compute_auto_labels, generate_output};
 
 #[derive(Parser)]
 #[command(name = "mbm-decompiler")]
@@ -63,13 +63,36 @@ fn main() -> Result<()> {
     let mut code_offsets = discover::discover_code(&cs, &fw, entry_points);
 
     // Extend code coverage into inter-function alignment-NOP gaps.
-    // Boundaries are named symbols plus already-discovered code offsets (branch
-    // targets etc.) so gaps ending at auto-labels are also filled.
+    // Boundaries are: named symbols, already-discovered code offsets, and
+    // auto-label targets (VA-immediates, data pointers); the last category
+    // is the one that catches NOP padding before non-branch label sites.
     let mut boundary_offsets: std::collections::BTreeSet<usize> = symbols
         .keys()
         .filter_map(|&va| fw.va_to_offset(va))
         .collect();
     boundary_offsets.extend(&code_offsets);
+
+    // Pre-compute auto-labels using initial code_offsets so their offsets can
+    // serve as gap-fill boundaries. NOP instructions added by gap-fill don't
+    // reference any VAs, so the set is stable across the fill.
+    let empty_labels = std::collections::BTreeSet::new();
+    let bootstrap_ctx = OutputContext {
+        fw: &fw,
+        symbols: &symbols,
+        symtab_entries: &symtab_entries,
+        name_strings: &name_strings,
+        code_offsets: &code_offsets,
+        annotations: &annotations,
+        cs: &cs,
+        auto_labels: &empty_labels,
+    };
+    let auto_labels = compute_auto_labels(&bootstrap_ctx);
+    for &va in &auto_labels {
+        if let Some(off) = fw.va_to_offset(va) {
+            boundary_offsets.insert(off);
+        }
+    }
+
     discover::fill_padding_gaps(&cs, &fw, &mut code_offsets, &boundary_offsets);
 
     println!("Code offsets discovered: {}", code_offsets.len());
@@ -93,6 +116,7 @@ fn main() -> Result<()> {
         code_offsets: &code_offsets,
         annotations: &annotations,
         cs: &cs,
+        auto_labels: &auto_labels,
     };
 
     generate_output(&ctx, &args.output)?;
