@@ -206,6 +206,20 @@ pub fn fill_padding_gaps(
                 None => break,
             }
         }
+        // A run that begins inside a decoded instruction (e.g. 0x90 bytes in
+        // the tail of an imm32) is part of that instruction up to its end.
+        if !nop_offs.is_empty()
+            && let Some(&prev) = code_offsets.range(..cur).next_back()
+        {
+            let bits = if bit16_offsets.contains(&prev) {
+                16
+            } else {
+                32
+            };
+            let insn = decode_insn_bits(&fw.content[prev..], fw.offset_to_va(prev), bits);
+            let end = prev + insn.len();
+            nop_offs.retain(|&o| o >= end);
+        }
         extra.extend(nop_offs);
     }
 
