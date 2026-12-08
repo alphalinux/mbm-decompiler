@@ -130,6 +130,11 @@ fn read_u32_le(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
 }
 
+/// Read `N` consecutive little-endian dwords starting at `off`.
+fn read_dwords<const N: usize>(b: &[u8], off: usize) -> [u32; N] {
+    std::array::from_fn(|i| read_u32_le(b, off + i * 4))
+}
+
 /// Emit `name equ va` for each symbol under a `; heading` comment, names
 /// padded to one column. Emits nothing when `syms` is empty.
 fn emit_equ_block(out: &mut String, heading: &str, syms: Vec<(u32, &str)>) {
@@ -223,6 +228,11 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     writeln!(out, "%%nop_end:").unwrap();
     writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
+    // VC_ENTRY: one row of a vc_table_N structure (4 small-value dwords, terminated by -1×4).
+    writeln!(out, "%macro VC_ENTRY 4").unwrap();
+    writeln!(out, "\tdd\t%1, %2, %3, %4").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
     // BSS symbols live in RAM (outside firmware image); define as absolute equates
     // so VXSYM entries and data dd references can use their names.
     let bss_syms = (ctx.symbols.values())
@@ -258,6 +268,12 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     let mut off = 0usize;
     let mut last_was_code = false;
     let mut current_bits: u32 = 32;
+    // Tracks the raw VxWorks symbol name of the most recently emitted global label.
+    // Used to gate VC_ENTRY emission to vc_table_* regions.
+    let mut current_sym_name = String::new();
+    // True only when the current vc_table_* symbol contains a 0xffffffff×4 sentinel row.
+    // Prevents uniform-value padding blocks from being misidentified as VC_ENTRY rows.
+    let mut current_sym_has_vc_sentinel = false;
 
     while off < len {
         let va = ctx.fw.offset_to_va(off);
@@ -265,6 +281,23 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
         if let Some(sym) = ctx.symbols.get(&va) {
             let raw_name = ctx.annotations.function_name(va, &sym.name);
             let name = sanitize_sym(raw_name);
+            current_sym_name = sym.name.clone();
+            // Scan the symbol extent for a 0xffffffff×4 sentinel to validate vc_table_* regions.
+            current_sym_has_vc_sentinel = if current_sym_name.starts_with("vc_table") {
+                let sym_start_off = off;
+                let sym_end_off = ctx
+                    .symbols
+                    .range((std::ops::Bound::Excluded(va), std::ops::Bound::Unbounded))
+                    .next()
+                    .and_then(|(&next_va, _)| ctx.fw.va_to_offset(next_va))
+                    .unwrap_or(len);
+                let sentinel = [0xffu8; 16];
+                (sym_start_off..sym_end_off.saturating_sub(15))
+                    .step_by(4)
+                    .any(|o| content[o..o + 16] == sentinel)
+            } else {
+                false
+            };
             writeln!(out).unwrap();
 
             if let Some(desc) = ctx
@@ -539,6 +572,38 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                         off += str_total_len;
                         continue;
                     }
+                }
+            }
+
+            // VC_ENTRY: 4-dword row of a vc_table_N structure.
+            // Each dword is a small value (< 0x1000) or the row terminator (0xffffffff).
+            // Only emit inside vc_table_* symbol regions to avoid false positives.
+            if current_sym_name.starts_with("vc_table")
+                && current_sym_has_vc_sentinel
+                && off.is_multiple_of(4)
+                && off + 16 <= len
+                && !insn_map.contains_key(&(off + 4))
+                && !insn_map.contains_key(&(off + 8))
+                && !insn_map.contains_key(&(off + 12))
+                && !has_label_inside(off, 16, ctx, &sym_map)
+            {
+                let d: [u32; 4] = read_dwords(content, off);
+                if d.iter().all(|&w| w == 0xffffffff || w < 0x1000) {
+                    let args = d.map(|w| {
+                        if w == 0xffffffff {
+                            "-1".to_string()
+                        } else {
+                            w.to_string()
+                        }
+                    });
+                    writeln!(
+                        out,
+                        "\tVC_ENTRY\t{}, {}, {}, {}",
+                        args[0], args[1], args[2], args[3]
+                    )
+                    .unwrap();
+                    off += 16;
+                    continue;
                 }
             }
 
