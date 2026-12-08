@@ -63,17 +63,16 @@ pub fn nasm_encoded_len(bytes: &[u8], bits: u32) -> usize {
         return bytes.len() - 1;
     }
 
-    // Case 3: MOV AL/EAX/AX, [disp32] and MOV [disp32], AL/EAX/AX.
-    // Original uses `8a/8b/88/89 05 xx xx xx xx` (6 bytes, ModRM=05 = [disp32]).
-    // NASM assembles to the compact `a0/a1/a2/a3 xx xx xx xx` form (5 bytes).
-    // iced encoder preserves the 6-byte form so no automatic padding occurs.
-    //
-    // Without 66h prefix: 8a/8b/88/89 05 = 6 bytes → NASM produces 5.
-    // With 66h prefix: 66 8b/89 05 = 7 bytes → NASM produces 6.
-    if bytes.len() >= 6 && matches!(bytes[0], 0x88..=0x8b) && bytes[1] == 0x05 {
-        return bytes.len() - 1;
-    }
-    if bytes.len() >= 7 && bytes[0] == 0x66 && matches!(bytes[1], 0x8b | 0x89) && bytes[2] == 0x05 {
+    // Case 3: MOV AL/AX/EAX, [disp32] and MOV [disp32], AL/AX/EAX, after
+    // any segment override and 66h prefix. Original uses `8a/8b/88/89 05
+    // disp32` (ModRM 05 = [disp32]); NASM assembles the compact `a0-a3
+    // moffs32` form, one byte shorter. iced round-trips the long form.
+    let p = bytes
+        .iter()
+        .take_while(|b| matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65))
+        .count();
+    let p = p + usize::from(bytes.get(p) == Some(&0x66));
+    if matches!(bytes.get(p..p + 2), Some([0x88..=0x8b, 0x05])) {
         return bytes.len() - 1;
     }
 
@@ -224,12 +223,71 @@ pub fn nasm_encoded_len(bytes: &[u8], bits: u32) -> usize {
                     if modrm_off + 1 < bytes.len() && (bytes[modrm_off] & 7) == 4 {
                         let sib_index = (bytes[modrm_off + 1] >> 3) & 7;
                         if sib_index == 4 {
-                            return bytes.len() - 1;
+                            // Also count disp32→disp8 saving if displacement fits in int8.
+                            let disp_saving = if insn.memory_displ_size() == 4
+                                && (-128..=127).contains(&mem_disp)
+                            {
+                                3
+                            } else {
+                                0
+                            };
+                            return bytes.len() - 1 - disp_saving;
                         }
                     }
                 }
+
+                // Case 13: [base + disp32] where disp32 fits in a signed byte.
+                // NASM uses mod=01 (disp8) instead of mod=10 (disp32), saving 3 bytes.
+                // Only when there IS a base register (no-base cases are Cases 10/10b).
+                if mem_base != Register::None
+                    && insn.memory_displ_size() == 4
+                    && (-128..=127).contains(&mem_disp)
+                {
+                    return bytes.len() - 3;
+                }
             }
         }
+    }
+
+    // Case 14: INC/DEC/PUSH r32 via `ff /0` / `ff /1` / `ff /6` (2-byte ModRM form)
+    // where the operand is a register (mod=11). NASM in BITS 32 uses the 1-byte
+    // short opcodes: `40+rd` (INC), `48+rd` (DEC), `50+rd` (PUSH).
+    // 16-bit variants with 66h prefix: 3 bytes → 2 bytes.
+    if bytes.len() >= 2
+        && bytes[0] == 0xff
+        && (bytes[1] >> 6) == 3  // mod=11 (register operand)
+        && {
+            let reg = (bytes[1] >> 3) & 7;
+            reg <= 1 || reg == 6  // /0 INC, /1 DEC, /6 PUSH
+        }
+    {
+        return bytes.len() - 1;
+    }
+    if bytes.len() >= 3 && bytes[0] == 0x66 && bytes[1] == 0xff && (bytes[2] >> 6) == 3 && {
+        let reg = (bytes[2] >> 3) & 7;
+        reg <= 1 || reg == 6
+    } {
+        return bytes.len() - 1;
+    }
+
+    // Case 15: MOV r/m32, imm32 via `c7 /0` (6 bytes) where operand is a register (mod=11).
+    // NASM uses the shorter `b8+rd imm32` form (5 bytes).
+    // 16-bit variant: `66 c7 /0 mod=11` (5 bytes) → `66 b8+rd imm16` (4 bytes).
+    if bytes.len() >= 6
+        && bytes[0] == 0xc7
+        && (bytes[1] >> 6) == 3       // mod=11
+        && ((bytes[1] >> 3) & 7) == 0
+    // /0 (MOV group)
+    {
+        return bytes.len() - 1;
+    }
+    if bytes.len() >= 5
+        && bytes[0] == 0x66
+        && bytes[1] == 0xc7
+        && (bytes[2] >> 6) == 3
+        && ((bytes[2] >> 3) & 7) == 0
+    {
+        return bytes.len() - 1;
     }
 
     // Case 12: address-size prefix (0x67) before an instruction that has no explicit
@@ -341,6 +399,12 @@ pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32, bits: u32) -> bool {
         return false;
     }
 
+    // Undocumented FPU instruction (D9 D8+i): iced decodes and re-encodes it
+    // identically, but NASM has no `fstpnce` mnemonic.
+    if insn.code() == iced_x86::Code::Fstpnce_sti {
+        return false;
+    }
+
     // [reg*2 + any_disp32] without a base register: the no-base SIB
     // encoding always uses a 32-bit displacement, regardless of value.
     // NASM would normally split [reg*2+disp] to [reg+reg*1+disp]
@@ -359,6 +423,31 @@ pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32, bits: u32) -> bool {
 
     // If the NASM-predicted length differs, the re-encoded form will differ.
     if nasm_encoded_len(bytes, bits) != bytes.len() {
+        return false;
+    }
+
+    // MOV AL/EAX, moffs and MOV moffs, AL/EAX (a0/a1/a2/a3, and 66-prefixed
+    // a1/a3 for the AX/moffs16 variants). These are already in NASM's compact
+    // preferred form; the iced encoder would output the longer 8a/8b/88/89 05
+    // form instead, so the length check below would wrongly reject them.
+    if !bytes.is_empty() && matches!(bytes[0], 0xa0..=0xa3) {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[0] == 0x66 && matches!(bytes[1], 0xa1 | 0xa3) {
+        return true;
+    }
+
+    // MOV r/m8/32, r8/32 where original uses r-source form (8a/8b) with mod=11
+    // (reg-to-reg). iced preserves the original form, but NASM assembles to the
+    // canonical r/m-destination form (88/89). Same size, different bytes.
+    if bytes.len() >= 2 && matches!(bytes[0], 0x8a | 0x8b) && (bytes[1] >> 6) == 3 {
+        return false;
+    }
+    if bytes.len() >= 3
+        && bytes[0] == 0x66
+        && matches!(bytes[1], 0x8a | 0x8b)
+        && (bytes[2] >> 6) == 3
+    {
         return false;
     }
 
@@ -410,6 +499,103 @@ pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32, bits: u32) -> bool {
                 | 0x3b
         )
         && (bytes[1] >> 6) == 3
+    {
+        return false;
+    }
+
+    // TEST r/m with non-canonical reg=1 in ModRM: NASM uses /0 (reg=0).
+    // f6 /1 = TEST r/m8, imm8 (alt); f7 /1 = TEST r/m32, imm32 (alt).
+    if bytes.len() >= 2 && (bytes[0] == 0xf6 || bytes[0] == 0xf7) && ((bytes[1] >> 3) & 7) == 1 {
+        return false;
+    }
+    if bytes.len() >= 3 && bytes[0] == 0x66 && bytes[1] == 0xf7 && ((bytes[2] >> 3) & 7) == 1 {
+        return false;
+    }
+
+    // SAL (reg=6) instead of canonical SHL (reg=4): NASM always assembles
+    // shl/sal using /4 (SHL opcode group), never /6 (SAL alias).
+    // Applies to c0, c1, d0, d1, d2, d3 shift-group opcodes.
+    if bytes.len() >= 2
+        && matches!(bytes[0], 0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3)
+        && ((bytes[1] >> 3) & 7) == 6
+    {
+        return false;
+    }
+    if bytes.len() >= 3
+        && bytes[0] == 0x66
+        && matches!(bytes[1], 0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3)
+        && ((bytes[2] >> 3) & 7) == 6
+    {
+        return false;
+    }
+
+    // FXCH via non-canonical `df c8+n` opcode: NASM uses `d9 c8+n`.
+    if bytes.len() >= 2 && bytes[0] == 0xdf && bytes[1] >= 0xc8 && bytes[1] <= 0xcf {
+        return false;
+    }
+
+    // Undocumented `df d0+i` / `df d8+i` register-form FPU aliases: iced
+    // preserves them, but NASM uses the canonical `dd d0+i` / `dd d8+i` forms.
+    if bytes.len() >= 2
+        && bytes[0] == 0xdf
+        && (bytes[1] & 0xc0) == 0xc0
+        && matches!((bytes[1] >> 3) & 7, 2 | 3)
+    {
+        return false;
+    }
+
+    // SIB with index=4 (no index) but non-zero scale field: NASM always
+    // encodes scale=0 when index=4. iced preserves the original scale.
+    // Guard with a memory-operand check first: opcodes like `push imm32`
+    // (0x68) have no ModRM, so byte[opc+1] is an immediate, not ModRM.
+    {
+        let has_mem = (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory);
+        if has_mem {
+            const PREFIXES: &[u8] = &[
+                0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3,
+            ];
+            let mut p = 0;
+            while p < bytes.len() && PREFIXES.contains(&bytes[p]) {
+                p += 1;
+            }
+            let opc_off = p;
+            let modrm_off = if opc_off < bytes.len() && bytes[opc_off] == 0x0f {
+                opc_off + 2
+            } else {
+                opc_off + 1
+            };
+            if modrm_off < bytes.len() {
+                let modrm = bytes[modrm_off];
+                let md = modrm >> 6;
+                let rm = modrm & 7;
+                if rm == 4 && md != 3 && modrm_off + 1 < bytes.len() {
+                    let sib = bytes[modrm_off + 1];
+                    if (sib >> 3) & 7 == 4 && sib >> 6 != 0 {
+                        return false;
+                    }
+                }
+            }
+        } // has_mem
+    }
+
+    // MOVSX EAX, AX (0f bf c0) is functionally identical to CWDE (98).
+    // NASM assembles `movsx eax, ax` as CWDE (1 byte), but iced round-trips
+    // it as the 3-byte `0f bf c0` form. Emit raw bytes to preserve the
+    // original encoding.
+    if bytes == [0x0f, 0xbf, 0xc0] {
+        return false;
+    }
+    // Similarly, MOVSX AX, AL (66 0f be c0) equals CBW (66 98 in 32-bit mode).
+    if bytes == [0x66, 0x0f, 0xbe, 0xc0] {
+        return false;
+    }
+
+    // Segment prefix followed immediately by FWAIT (0x9b): iced round-trips
+    // the original `seg 9b` order, but NASM assembles `seg wait` as `9b seg`
+    // (FWAIT before the segment override byte).
+    if bytes.len() >= 2
+        && matches!(bytes[0], 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65)
+        && bytes[1] == 0x9b
     {
         return false;
     }
