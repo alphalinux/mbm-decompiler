@@ -210,6 +210,37 @@ fn main() -> Result<()> {
             protected_offsets.insert(off + k);
         }
     }
+    // Protect emu387 instruction emulator dispatch table entries (16-byte EMU387_ENTRY records).
+    // Layout: {mnemonic_ptr, opcode, flags, mask}. The flags dword (e.g.
+    // 0x40000000 = bytes 00 00 00 40) and mask dword decode as valid
+    // instructions; without protection discover_uncovered_code classifies
+    // the entry as code and blocks the EMU387_ENTRY macro emitter.
+    {
+        let content = &fw.content;
+        let mut off = 0usize;
+        while off + 16 <= content.len() {
+            let d0 = u32::from_le_bytes(content[off..off + 4].try_into().unwrap());
+            let d1 = u32::from_le_bytes(content[off + 4..off + 8].try_into().unwrap());
+            let d2 = u32::from_le_bytes(content[off + 8..off + 12].try_into().unwrap());
+            let d3 = u32::from_le_bytes(content[off + 12..off + 16].try_into().unwrap());
+            // d[0] points to a short alphanumeric mnemonic string (e.g. "UD2\0").
+            let is_mnemonic = fw.va_to_offset(d0).map_or(false, |str_off| {
+                let bytes = &fw.content[str_off..];
+                match bytes.iter().position(|&b| b == 0) {
+                    Some(n) if n >= 2 && n <= 12 => bytes[..n]
+                        .iter()
+                        .all(|&b| b.is_ascii_alphanumeric() || b == b' '),
+                    _ => false,
+                }
+            });
+            if is_mnemonic && d1 > 0 && d1 < 0x1000 && (d2 & 0xf0000000 != 0) && d3 != 0 {
+                for k in 0..16 {
+                    protected_offsets.insert(off + k);
+                }
+            }
+            off += 4;
+        }
+    }
     let uncovered_entries = discover::discover_uncovered_code(
         &fw,
         &mut code_offsets,

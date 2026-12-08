@@ -246,6 +246,11 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     writeln!(out, "\tdd\t%1, %2, %3, %4").unwrap();
     writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
+    // EMU387_ENTRY: one row of the emu387 instruction emulator dispatch table {handler, opcode, flags, mask}.
+    writeln!(out, "%macro EMU387_ENTRY 4").unwrap();
+    writeln!(out, "\tdd\t%1, %2, %3, %4").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
     // BSS symbols live in RAM (outside firmware image); define as absolute equates
     // so VXSYM entries and data dd references can use their names.
     let bss_syms = (ctx.symbols.values())
@@ -630,6 +635,42 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                 }
             }
 
+            // EMU387_ENTRY: 4-dword row of the emu387 instruction emulator dispatch table.
+            // Layout: {mnemonic_ptr, opcode, flags, mask}
+            // d[0] → 2-12 char alphanumeric NUL-terminated mnemonic (e.g. "AAD\0", "FSTP\0").
+            // d[1] → opcode in (0, 0x1000); d[2] top nibble non-zero; d[3] non-zero.
+            // d[2] flag bits vary by entry class (bit 28–31 used); no single bit is universal.
+            if off % 4 == 0 && off + 16 <= len && !has_named_label_inside(off, 16, ctx) {
+                let d: [u32; 4] = read_dwords(content, off);
+                let is_mnemonic = ctx.fw.va_to_offset(d[0]).map_or(false, |str_off| {
+                    let bytes = &content[str_off..];
+                    match bytes.iter().position(|&b| b == 0) {
+                        Some(n) if n >= 2 && n <= 12 => bytes[..n]
+                            .iter()
+                            .all(|&b| b.is_ascii_alphanumeric() || b == b' '),
+                        _ => false,
+                    }
+                });
+                let is_emul_entry = is_mnemonic
+                    && d[1] > 0
+                    && d[1] < 0x1000
+                    && (d[2] & 0xf0000000 != 0)
+                    && d[3] != 0;
+                if is_emul_entry {
+                    let handler = sym_map
+                        .name_for(d[0])
+                        .unwrap_or_else(|| format!("{:#010x}", d[0]));
+                    writeln!(
+                        out,
+                        "\tEMU387_ENTRY\t{handler}, {:#010x}, {:#010x}, {:#010x}",
+                        d[1], d[2], d[3]
+                    )
+                    .unwrap();
+                    off += 16;
+                    continue;
+                }
+            }
+
             // Alignment NOP patterns in data regions (gap-filling didn't reach these).
             {
                 // NOP1 run: 0x90 × N. Compress to `times N nop` when N > 1.
@@ -919,6 +960,23 @@ fn scan_cstring_min(content: &[u8], off: usize, min_content_len: usize) -> Optio
         }
     }
     None
+}
+
+/// Like `has_label_inside` but ignores auto-labels; it only blocks on named
+/// VxWorks symbols and annotation labels. Used by EMU387_ENTRY so that
+/// spurious auto-label references inside an entry don't prevent macro emission.
+fn has_named_label_inside(off: usize, len: usize, ctx: &OutputContext) -> bool {
+    for k in 1..len {
+        let inner_va = ctx.fw.offset_to_va(off) + k as u32;
+        if ctx.symbols.contains_key(&inner_va)
+            || ctx.annotations.labels.contains_key(&inner_va)
+            || ctx.name_strings.contains_key(&inner_va)
+            || ctx.plain_name_strings.contains_key(&inner_va)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// True if any symbol or label VA falls strictly inside `off+1 .. off+len`.
