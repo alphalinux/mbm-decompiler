@@ -539,11 +539,11 @@ fn main() -> Result<()> {
     };
 
     // ── Generate output ───────────────────────────────────────────────────
-    generate_output(&asm_string, &args.output, fw.base_va)?;
+    generate_output(&asm_string, &args.output, &args.firmware, fw.base_va)?;
 
     println!("\nDone. Build with:  cd {} && make", args.output.display());
     println!(
-        "Verify with:       cd {} && make check FIRMWARE_ORIG=<path>",
+        "Verify with:       cd {} && make check",
         args.output.display()
     );
 
