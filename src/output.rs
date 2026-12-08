@@ -60,7 +60,8 @@ pub fn generate_output(ctx: &OutputContext, out_dir: &Path) -> Result<()> {
 /// Emit `slice` as `db`/`dd` directives, substituting any known firmware VA
 /// appearing as a 4-byte little-endian value in the instruction bytes with a
 /// `dd symbol` reference. Used for instructions that NASM would not
-/// re-encode to the original firmware bytes.
+/// re-encode to the original firmware bytes, and for branches to targets
+/// that have no label.
 fn emit_raw_with_syms(
     slice: &[u8],
     insn: &iced_x86::Instruction,
@@ -372,7 +373,14 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                         .map(|b| format!("{b:02x}"))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    if nasm_re_encodes_identically(slice, va, bits) {
+                    // If a branch/call target has no label, NASM emits an
+                    // R_386_PC8/PC32 relocation against the NULL symbol, which
+                    // the linker cannot resolve. Force raw bytes in that case.
+                    let force_raw = (insn.mnemonic() == iced_x86::Mnemonic::Jmp
+                        || is_conditional_branch(&insn)
+                        || is_call(&insn))
+                        && get_branch_target(&insn).is_some_and(|t| sym_map.name_for(t).is_none());
+                    if !force_raw && nasm_re_encodes_identically(slice, va, bits) {
                         writeln!(out, "{formatted:<60} ; {raw_hex}").unwrap();
                     } else {
                         // NASM would re-encode differently (shorter, prefix-swap,
