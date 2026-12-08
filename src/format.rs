@@ -6,15 +6,16 @@
 //! then substitutes symbolic label names for firmware VA immediates and
 //! memory references.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
-use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, Mnemonic, NasmFormatter, OpKind};
+use iced_x86::{Formatter, Instruction, Mnemonic, NasmFormatter, OpKind};
 
 use crate::vxworks::Symbol;
 use crate::x86::{
-    find_absolute_mem_ref, find_va_immediate, get_branch_target, is_call, is_conditional_branch,
-    mem_operand_hint,
+    find_absolute_mem_ref, find_va_immediate, get_branch_target, has_memory_operand, is_call,
+    is_conditional_branch, mem_operand_hint,
 };
 
 pub struct SymbolMap<'a> {
@@ -78,7 +79,7 @@ pub fn sanitize_sym(name: &str) -> String {
     }
 }
 
-/// Format raw instruction bytes as NASM syntax using iced-x86 NasmFormatter.
+/// Format `insn` (decoded from `bytes`) as NASM syntax using iced-x86 NasmFormatter.
 ///
 /// `show_branch_size=true` ensures short branches get the `short` keyword
 /// (e.g. `jle short label`) so NASM preserves the original 2-byte encoding.
@@ -93,20 +94,24 @@ pub fn sanitize_sym(name: &str) -> String {
 /// - mod=10 disp32=0 (displ_size=4, disp=0, base present): insert `dword 0+`
 ///   so NASM keeps the 6-byte mod=10 form. Skip base=None; that is absolute
 ///   [disp32] addressing (mod=00 rm=5), not a zero-displaced register ref.
-fn format_with_nasm(bytes: &[u8], va: u64, bits: u32, loose: bool) -> String {
-    let mut decoder = Decoder::with_ip(bits, bytes, va, DecoderOptions::NONE);
-    let insn = decoder.decode();
-    let mut formatter = NasmFormatter::new();
-    formatter.options_mut().set_show_branch_size(true);
-    formatter.options_mut().set_uppercase_hex(false);
-    formatter.options_mut().set_hex_prefix("0x");
-    formatter.options_mut().set_hex_suffix("");
-    formatter.options_mut().set_show_useless_prefixes(true);
+fn format_with_nasm(insn: &Instruction, bytes: &[u8], bits: u32, loose: bool) -> String {
+    thread_local! {
+        static FORMATTER: RefCell<NasmFormatter> = RefCell::new({
+            let mut f = NasmFormatter::new();
+            let o = f.options_mut();
+            o.set_show_branch_size(true);
+            o.set_uppercase_hex(false);
+            o.set_hex_prefix("0x");
+            o.set_hex_suffix("");
+            o.set_show_useless_prefixes(true);
+            f
+        });
+    }
     let mut output = String::new();
-    formatter.format(&insn, &mut output);
+    FORMATTER.with_borrow_mut(|f| f.format(insn, &mut output));
 
     if !loose {
-        if let Some(hint) = mem_operand_hint(&insn) {
+        if let Some(hint) = mem_operand_hint(insn) {
             output = output.replacen('[', &format!("[{hint}"), 1);
         }
 
@@ -128,11 +133,8 @@ fn format_with_nasm(bytes: &[u8], va: u64, bits: u32, loose: bool) -> String {
         // override.
         if bits == 16 {
             let single_67 = bytes.len() >= 2 && bytes[0] == 0x67 && bytes[1] != 0x67;
-            if single_67 && !output.contains("a32") {
-                let has_mem = (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory);
-                if !has_mem {
-                    output = format!("a32 {output}");
-                }
+            if single_67 && !output.contains("a32") && !has_memory_operand(insn) {
+                output = format!("a32 {output}");
             }
         }
     }
@@ -152,7 +154,7 @@ pub fn format_instruction(
     bits: u32,
     loose: bool,
 ) -> String {
-    let nasm_text = format_with_nasm(bytes, insn.ip(), bits, loose);
+    let nasm_text = format_with_nasm(insn, bytes, bits, loose);
 
     let is_jmp = insn.mnemonic() == Mnemonic::Jmp;
     let is_cond = is_conditional_branch(insn);
