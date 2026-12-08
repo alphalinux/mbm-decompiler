@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 
 use crate::annotations::Annotations;
 use crate::discover::{build_insn_map, jump_table_base, padding_nop_len};
-use crate::firmware::{Firmware, cstring_len, is_db_text_byte, is_str_byte, text_run_len};
+use crate::firmware::{
+    Firmware, cstring_len, is_db_text_byte, is_str_byte, read_dwords, read_u32_le, text_run_len,
+};
 use crate::format::{
     SymbolMap, escape_for_nasm, format_data_word, format_instruction, label_for_va, sanitize_sym,
 };
@@ -212,16 +214,6 @@ fn emit_raw_with_syms(
         emit_comment(&mut line, comment);
         writeln!(out, "{line}").unwrap();
     }
-}
-
-#[inline]
-fn read_u32_le(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
-}
-
-/// Read `N` consecutive little-endian dwords starting at `off`.
-fn read_dwords<const N: usize>(b: &[u8], off: usize) -> [u32; N] {
-    std::array::from_fn(|i| read_u32_le(b, off + i * 4))
 }
 
 /// Emit `name equ va` for each symbol under a `; heading` comment, names

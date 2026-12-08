@@ -104,3 +104,14 @@ pub fn cstring_len(
     let n = text_run_len(content, off, text);
     (n >= min_len && content.get(off + n) == Some(&0)).then_some(n + 1)
 }
+
+/// Read the little-endian dword at `off`.
+#[inline]
+pub fn read_u32_le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+/// Read `N` consecutive little-endian dwords starting at `off`.
+pub fn read_dwords<const N: usize>(b: &[u8], off: usize) -> [u32; N] {
+    std::array::from_fn(|i| read_u32_le(b, off + i * 4))
+}

@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::firmware::Firmware;
+use crate::firmware::{Firmware, read_dwords};
 
 /// VxWorks symbol type byte extracted from the embedded symbol table.
 /// 0x05 = TEXT (function), 0x07 = DATA (initialized variable/table),
@@ -160,13 +160,7 @@ pub fn parse_symbol_table(
         if entries.contains_key(&off) {
             continue;
         }
-        let word = |o: usize| -> u32 { u32::from_le_bytes(data[o..o + 4].try_into().unwrap()) };
-        let name_ptr = word(off);
-        let getter = word(off + 4);
-        let type_flags = word(off + 8);
-        let validator = word(off + 12);
-        let setter = word(off + 16);
-        let initializer = word(off + 20);
+        let [name_ptr, getter, type_flags, validator, setter, initializer] = read_dwords(data, off);
 
         // Criterion 1: name_ptr is a known _identifier\0 string VA, OR points
         // to a plain identifier\0 string (no leading '_').
