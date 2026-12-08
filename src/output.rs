@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::annotations::Annotations;
-use crate::discover::{build_insn_map, jump_table_base, padding_nop_len};
+use crate::discover::{build_insn_map, is_emu387_entry, jump_table_base, padding_nop_len};
 use crate::firmware::{
     Firmware, cstring_len, is_db_text_byte, is_str_byte, read_dwords, read_u32_le, text_run_len,
 };
@@ -341,7 +341,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out, "\tdd\t%1, %2, %3, %4").unwrap();
     writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
-    // EMU387_ENTRY: one row of the emu387 instruction emulator dispatch table {handler, opcode, flags, mask}.
+    // EMU387_ENTRY: one row of the emu387 instruction emulator dispatch table {mnemonic, opcode, flags, mask}.
     writeln!(out, "%macro EMU387_ENTRY 4").unwrap();
     writeln!(out, "\tdd\t%1, %2, %3, %4").unwrap();
     writeln!(out, "%endmacro").unwrap();
@@ -1011,40 +1011,24 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             }
 
             // EMU387_ENTRY: 4-dword row of the emu387 instruction emulator dispatch table.
-            // Layout: {mnemonic_ptr, opcode, flags, mask}
-            // d[0] → 2-12 char alphanumeric NUL-terminated mnemonic (e.g. "AAD\0", "FSTP\0").
-            // d[1] → opcode in (0, 0x1000); d[2] top nibble non-zero; d[3] non-zero.
-            // d[2] flag bits vary by entry class (bit 28–31 used); no single bit is universal.
-            if off % 4 == 0 && off + 16 <= len && !has_named_label_inside(off, 16, ctx) {
+            if off.is_multiple_of(4)
+                && off + 16 <= len
+                && !has_named_label_inside(off, 16, ctx)
+                && is_emu387_entry(ctx.fw, off)
+            {
                 let d: [u32; 4] = read_dwords(content, off);
-                let is_mnemonic = ctx.fw.va_to_offset(d[0]).map_or(false, |str_off| {
-                    let bytes = &content[str_off..];
-                    match bytes.iter().position(|&b| b == 0) {
-                        Some(n) if n >= 2 && n <= 12 => bytes[..n]
-                            .iter()
-                            .all(|&b| b.is_ascii_alphanumeric() || b == b' '),
-                        _ => false,
-                    }
-                });
-                let is_emul_entry = is_mnemonic
-                    && d[1] > 0
-                    && d[1] < 0x1000
-                    && (d[2] & 0xf0000000 != 0)
-                    && d[3] != 0;
-                if is_emul_entry {
-                    let handler = sym_map
-                        .name_for(d[0])
-                        .unwrap_or_else(|| format!("{:#010x}", d[0]));
-                    writeln!(
-                        out,
-                        "\tEMU387_ENTRY\t{handler}, {:#010x}, {:#010x}, {:#010x}",
-                        d[1], d[2], d[3]
-                    )
-                    .unwrap();
-                    last_was_emu387_entry = true;
-                    off += 16;
-                    continue;
-                }
+                let mnemonic = sym_map
+                    .name_for(d[0])
+                    .unwrap_or_else(|| format!("{:#010x}", d[0]));
+                writeln!(
+                    out,
+                    "\tEMU387_ENTRY\t{mnemonic}, {:#010x}, {:#010x}, {:#010x}",
+                    d[1], d[2], d[3]
+                )
+                .unwrap();
+                last_was_emu387_entry = true;
+                off += 16;
+                continue;
             }
 
             // CTYPE_ENTRY: 3-dword row of the __ctype parameter-type dispatch table.
