@@ -1017,6 +1017,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 && is_emu387_entry(ctx.fw, off)
             {
                 let d: [u32; 4] = read_dwords(content, off);
+                emit_inner_label_equs(&mut out, &sym_map, ctx.fw.offset_to_va(off), 16);
                 let mnemonic = sym_map
                     .name_for(d[0])
                     .unwrap_or_else(|| format!("{:#010x}", d[0]));
@@ -1067,14 +1068,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     && ctx.fw.contains_va(d[5]);
                 if is_ppp_entry {
                     let base_va = ctx.fw.offset_to_va(off);
-                    emit_inner_label_equs(
-                        &mut out,
-                        &sym_map,
-                        base_va,
-                        24,
-                        &current_sym_name,
-                        current_sym_start_va,
-                    );
+                    emit_inner_label_equs(&mut out, &sym_map, base_va, 24);
                     let name = sym_map
                         .name_for(d[5])
                         .unwrap_or_else(|| format!("{:#010x}", d[5]));
@@ -1189,6 +1183,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 && current_sym_name.starts_with("FRUS_")
                 && off.is_multiple_of(4)
                 && off + 8 <= len
+                && !has_label_inside(off, 8, ctx, &sym_map)
             {
                 let d0 = read_u32_le(content, off);
                 let d1 = read_u32_le(content, off + 4);
@@ -1231,14 +1226,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 let d: [u32; 3] = read_dwords(content, off);
                 if d[0] > 0x10000 && ctx.symbols.contains_key(&d[1]) && d[2] == 0 {
                     let base_va = ctx.fw.offset_to_va(off);
-                    emit_inner_label_equs(
-                        &mut out,
-                        &sym_map,
-                        base_va,
-                        12,
-                        &current_sym_name,
-                        current_sym_start_va,
-                    );
+                    emit_inner_label_equs(&mut out, &sym_map, base_va, 12);
                     let handler = sym_map
                         .name_for(d[1])
                         .unwrap_or_else(|| format!("{:#010x}", d[1]));
@@ -1268,14 +1256,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     let valid_raw = !valid_name && name_field[4..].iter().all(|&b| b == 0);
                     if valid_name || valid_raw {
                         let base_va = ctx.fw.offset_to_va(off);
-                        emit_inner_label_equs(
-                            &mut out,
-                            &sym_map,
-                            base_va,
-                            32,
-                            &current_sym_name,
-                            current_sym_start_va,
-                        );
+                        emit_inner_label_equs(&mut out, &sym_map, base_va, 32);
                         if valid_name {
                             let nul = name_field.iter().position(|&b| b == 0).unwrap();
                             let name = escape_for_nasm(&name_field[..nul]);
@@ -1304,14 +1285,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     });
                     if valid_name {
                         let base_va = ctx.fw.offset_to_va(off);
-                        emit_inner_label_equs(
-                            &mut out,
-                            &sym_map,
-                            base_va,
-                            64,
-                            &current_sym_name,
-                            current_sym_start_va,
-                        );
+                        emit_inner_label_equs(&mut out, &sym_map, base_va, 64);
                         let dwords: Vec<u32> =
                             (1..12).map(|i| read_u32_le(content, off + i * 4)).collect();
                         let nul = name_field.iter().position(|&b| b == 0).unwrap();
@@ -1346,14 +1320,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     let type_ = read_u32_le(content, off + 24);
                     let size_mask = read_u32_le(content, off + 28);
                     let base_va = ctx.fw.offset_to_va(off);
-                    emit_inner_label_equs(
-                        &mut out,
-                        &sym_map,
-                        base_va,
-                        32,
-                        &current_sym_name,
-                        current_sym_start_va,
-                    );
+                    emit_inner_label_equs(&mut out, &sym_map, base_va, 32);
                     let nul = name_field.iter().position(|&b| b == 0).unwrap();
                     let name = escape_for_nasm(&name_field[..nul]);
                     writeln!(out, "\tFL_DIR_ENTRY\t{base_offset:#010x}, {type_:#010x}, {size_mask:#010x}, {name}").unwrap();
@@ -1373,14 +1340,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     // Interior auto-labels (e.g. code that reads individual fields) can't be
                     // emitted as position markers inside the macro; define them as equ offsets.
                     let base_va = ctx.fw.offset_to_va(off);
-                    emit_inner_label_equs(
-                        &mut out,
-                        &sym_map,
-                        base_va,
-                        20,
-                        &current_sym_name,
-                        current_sym_start_va,
-                    );
+                    emit_inner_label_equs(&mut out, &sym_map, base_va, 20);
                     let func = sym_map
                         .name_for(d[2])
                         .unwrap_or_else(|| format!("{:#010x}", d[2]));
@@ -1405,14 +1365,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 let d: [u32; 2] = read_dwords(content, off);
                 if d[0] < 0x100 && ctx.fw.contains_va(d[1]) {
                     let base_va = ctx.fw.offset_to_va(off);
-                    emit_inner_label_equs(
-                        &mut out,
-                        &sym_map,
-                        base_va,
-                        8,
-                        &current_sym_name,
-                        current_sym_start_va,
-                    );
+                    emit_inner_label_equs(&mut out, &sym_map, base_va, 8);
                     let handler = sym_map
                         .name_for(d[1])
                         .unwrap_or_else(|| format!("{:#010x}", d[1]));
@@ -1431,14 +1384,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 let d: [u32; 5] = read_dwords(content, off);
                 if d[0] <= 0x20 && d[1] <= 4 && d[2] <= 1 && d[3] <= 2 && ctx.fw.contains_va(d[4]) {
                     let base_va = ctx.fw.offset_to_va(off);
-                    emit_inner_label_equs(
-                        &mut out,
-                        &sym_map,
-                        base_va,
-                        20,
-                        &current_sym_name,
-                        current_sym_start_va,
-                    );
+                    emit_inner_label_equs(&mut out, &sym_map, base_va, 20);
                     let handler = sym_map
                         .name_for(d[4])
                         .unwrap_or_else(|| format!("{:#010x}", d[4]));
@@ -1467,14 +1413,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 }
                 if d[0] > 0x10000 && ctx.fw.contains_va(d[1]) && d[2] == 0 {
                     let base_va = ctx.fw.offset_to_va(off);
-                    emit_inner_label_equs(
-                        &mut out,
-                        &sym_map,
-                        base_va,
-                        12,
-                        &current_sym_name,
-                        current_sym_start_va,
-                    );
+                    emit_inner_label_equs(&mut out, &sym_map, base_va, 12);
                     let handler = sym_map
                         .name_for(d[1])
                         .unwrap_or_else(|| format!("{:#010x}", d[1]));
@@ -1493,14 +1432,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 let d: [u32; 3] = read_dwords(content, off);
                 if d[0] >> 24 == 0x02 && d[1] == 0 && ctx.fw.contains_va(d[2]) {
                     let base_va = ctx.fw.offset_to_va(off);
-                    emit_inner_label_equs(
-                        &mut out,
-                        &sym_map,
-                        base_va,
-                        12,
-                        &current_sym_name,
-                        current_sym_start_va,
-                    );
+                    emit_inner_label_equs(&mut out, &sym_map, base_va, 12);
                     let type_code = format!("{:#010x}", d[0]);
                     let handler = sym_map
                         .name_for(d[2])
@@ -1520,14 +1452,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 let d: [u32; 4] = read_dwords(content, off);
                 if d[0] == 0 && ctx.fw.contains_va(d[1]) && d[2] != 0 && d[3] == 0 {
                     let base_va = ctx.fw.offset_to_va(off);
-                    emit_inner_label_equs(
-                        &mut out,
-                        &sym_map,
-                        base_va,
-                        16,
-                        &current_sym_name,
-                        current_sym_start_va,
-                    );
+                    emit_inner_label_equs(&mut out, &sym_map, base_va, 16);
                     let name = sym_map
                         .name_for(d[1])
                         .unwrap_or_else(|| format!("{:#010x}", d[1]));
@@ -1550,14 +1475,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 let d: [u32; 6] = read_dwords(content, off);
                 if d[0] < 0x10000 {
                     let base_va = ctx.fw.offset_to_va(off);
-                    emit_inner_label_equs(
-                        &mut out,
-                        &sym_map,
-                        base_va,
-                        24,
-                        &current_sym_name,
-                        current_sym_start_va,
-                    );
+                    emit_inner_label_equs(&mut out, &sym_map, base_va, 24);
                     writeln!(
                         out,
                         "\tMBM_ENTRY\t{:#010x}, {:#010x}, {:#010x}, {:#010x}, {:#010x}, {:#010x}",
@@ -1584,14 +1502,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     && (count..8).all(|i| d[4 + i] == 0)
                 {
                     let base_va = ctx.fw.offset_to_va(off);
-                    emit_inner_label_equs(
-                        &mut out,
-                        &sym_map,
-                        base_va,
-                        52,
-                        &current_sym_name,
-                        current_sym_start_va,
-                    );
+                    emit_inner_label_equs(&mut out, &sym_map, base_va, 52);
                     let name = sym_map
                         .name_for(d[2])
                         .unwrap_or_else(|| format!("{:#010x}", d[2]));
@@ -1644,14 +1555,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     && (4..12).all(|i| d[i] == d[4])
                 {
                     let base_va = ctx.fw.offset_to_va(off);
-                    emit_inner_label_equs(
-                        &mut out,
-                        &sym_map,
-                        base_va,
-                        52,
-                        &current_sym_name,
-                        current_sym_start_va,
-                    );
+                    emit_inner_label_equs(&mut out, &sym_map, base_va, 52);
                     let name = sym_map
                         .name_for(d[2])
                         .unwrap_or_else(|| format!("{:#010x}", d[2]));
@@ -1763,7 +1667,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 if off.is_multiple_of(4)
                     && off + 24 <= len
                     && content[off..off + 24].iter().all(|&b| b == 0)
-                    && !has_named_label_inside(off, 24, ctx)
+                    && !has_label_inside(off, 24, ctx, &sym_map)
                 {
                     writeln!(out, "\tCMD_SENTINEL").unwrap();
                     off += 24;
@@ -1777,7 +1681,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 if off.is_multiple_of(4)
                     && off + 16 <= len
                     && content[off..off + 16].iter().all(|&b| b == 0)
-                    && !has_named_label_inside(off, 16, ctx)
+                    && !has_label_inside(off, 16, ctx, &sym_map)
                 {
                     writeln!(out, "\tEMU387_SENTINEL").unwrap();
                     off += 16;
@@ -1791,7 +1695,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 if off.is_multiple_of(4)
                     && off + 20 <= len
                     && content[off..off + 20].iter().all(|&b| b == 0)
-                    && !has_named_label_inside(off, 20, ctx)
+                    && !has_label_inside(off, 20, ctx, &sym_map)
                 {
                     writeln!(out, "\tDIAG_SENTINEL").unwrap();
                     off += 20;
@@ -2096,20 +2000,13 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
 }
 
 /// Define each auto-label that falls inside a `size`-byte macro row starting
-/// at `base_va`, relative to the enclosing symbol. Call just before emitting
+/// at `base_va`, relative to `$` (the row start). Call just before emitting
 /// the row.
-fn emit_inner_label_equs(
-    out: &mut String,
-    sym_map: &SymbolMap,
-    base_va: u32,
-    size: u32,
-    sym_name: &str,
-    sym_start_va: u32,
-) {
-    for inner_va in base_va + 1..base_va + size {
+fn emit_inner_label_equs(out: &mut String, sym_map: &SymbolMap, base_va: u32, size: u32) {
+    for k in 1..size {
+        let inner_va = base_va + k;
         if sym_map.auto_labels.contains(&inner_va) {
-            let label = label_for_va(inner_va);
-            writeln!(out, "{label} equ {sym_name} + {}", inner_va - sym_start_va).unwrap();
+            writeln!(out, "{} equ $ + {k}", label_for_va(inner_va)).unwrap();
         }
     }
 }
@@ -2228,8 +2125,8 @@ fn ext80_to_f64(exp_word: u32, mant_hi: u32, mant_lo: u32) -> f64 {
 }
 
 /// Like `has_label_inside` but ignores auto-labels; it only blocks on named
-/// VxWorks symbols and annotation labels. Used by EMU387_ENTRY so that
-/// spurious auto-label references inside an entry don't prevent macro emission.
+/// VxWorks symbols and annotation labels. The table-row emitters use it and
+/// define any auto-label inside the row with `emit_inner_label_equs`.
 fn has_named_label_inside(off: usize, len: usize, ctx: &OutputContext) -> bool {
     for k in 1..len {
         let inner_va = ctx.fw.offset_to_va(off) + k as u32;
