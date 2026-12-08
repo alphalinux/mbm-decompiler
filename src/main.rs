@@ -62,6 +62,10 @@ fn main() -> Result<()> {
         .iter()
         .filter(|(_, s)| s.sym_type == vxworks::SYM_TYPE_TEXT)
         .filter(|(_, s)| !s.name.starts_with("_vt$"))
+        .filter(|(va, _)| {
+            fw.va_to_offset(**va)
+                .is_some_and(|off| !discover::text_symbol_looks_like_data(&fw, off))
+        })
         .map(|(&va, _)| va);
     // `.text` ends where the first initialized-data symbol begins.
     let text_end_va = symbols

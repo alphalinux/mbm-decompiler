@@ -100,6 +100,13 @@ pub fn discover_code(
     code_offsets
 }
 
+/// True if a TEXT symbol at content offset `off` is data rather than a
+/// function entry: its first byte is an ADD r/m opcode (0x00-0x03), never a
+/// function prologue.
+pub fn text_symbol_looks_like_data(fw: &Firmware, off: usize) -> bool {
+    fw.content[off] <= 0x03
+}
+
 /// Largest N accepted in a jmp-over-NOP (`eb N` + N `0x90`). Padding to a
 /// 16-byte boundary is at most 15 bytes, i.e. `eb 0d` plus 13 NOPs.
 const MAX_NOP_JMP_SKIP: usize = 13;
@@ -320,6 +327,13 @@ pub fn discover_uncovered_code(
 
     while off + 4 <= len {
         if coverage[off] != 0 || bit16_offsets.contains(&off) {
+            off += 4;
+            continue;
+        }
+        // Opcodes 0x00–0x03 (ADD r/m, r8/r32) are never function prologues.
+        // Sequences like `03 e0` (add esp,eax) inside data tables pass the
+        // 8-instruction heuristic but are clearly not code entry points.
+        if content[off] <= 0x03 {
             off += 4;
             continue;
         }
