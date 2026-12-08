@@ -204,7 +204,7 @@ fn write_makefile(path: &Path, firmware: &Path) -> Result<()> {
 # Usage:
 #   make                assemble and link firmware_content.bin
 #   make check          verify firmware.bin is bit-identical to original
-#   make firmware.bin   build patched firmware image
+#   make firmware.bin   assemble firmware.nasm into a flashable image
 #   make clean          remove generated build artifacts
 
 NASM     := nasm
@@ -237,7 +237,7 @@ check: firmware.bin
 	fi
 
 clean:
-	rm -f firmware.o firmware.lst firmware.elf firmware_content.bin firmware.bin
+	rm -f firmware.o firmware.lst firmware.elf firmware_content.bin firmware.bin firmware.nasm.orig firmware.nasm.rej
 
 .PHONY: check clean
 "#
