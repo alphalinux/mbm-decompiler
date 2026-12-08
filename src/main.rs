@@ -44,12 +44,32 @@ struct Args {
     /// Output will not reassemble to the original binary.
     #[arg(long)]
     loose: bool,
+
+    /// Base virtual address of the first byte of executable content.
+    /// MBM default: 0x1070f8.
+    /// CMM3: 0x03fa0000.
+    #[arg(
+        long,
+        default_value_t = firmware::MBM_BASE_VA,
+        hide_default_value = true,
+        value_parser = parse_u32_arg
+    )]
+    base_va: u32,
+}
+
+/// A command-line number: hex with a `0x` prefix, decimal without.
+fn parse_u32_arg(s: &str) -> Result<u32, String> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|e| e.to_string())
+    } else {
+        s.parse::<u32>().map_err(|e| e.to_string())
+    }
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    let fw = Firmware::load(&args.firmware)?;
+    let fw = Firmware::load(&args.firmware, args.base_va)?;
     println!(
         "Loaded: {} ({} bytes content)",
         args.firmware.display(),
@@ -474,7 +494,7 @@ fn main() -> Result<()> {
     });
 
     // ── Generate output ───────────────────────────────────────────────────
-    generate_output(&asm_string, &args.output)?;
+    generate_output(&asm_string, &args.output, fw.base_va)?;
 
     println!("\nDone. Build with:  cd {} && make", args.output.display());
     println!(

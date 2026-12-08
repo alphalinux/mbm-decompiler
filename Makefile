@@ -11,7 +11,9 @@
 #   make distclean    also remove Rust build artifacts
 
 FIRMWARE    ?= ../GS1280/mbm_v2_7_7.bin
-OUTPUT_DIR  := output
+OUTPUT_DIR  ?= output
+# Same as firmware::MBM_BASE_VA, the decompiler's --base-va default.
+BASE_VA     ?= 0x1070f8
 CARGO       := cargo
 PYTHON      := python3
 DECOMPILER  := target/release/mbm-decompiler
@@ -27,7 +29,7 @@ $(DECOMPILER): $(wildcard src/*.rs) Cargo.toml Cargo.lock
 	$(CARGO) build --release
 
 $(OUTPUT_DIR)/firmware.nasm: $(FIRMWARE) $(DECOMPILER)
-	$(DECOMPILER) $(FIRMWARE) --output $(OUTPUT_DIR)
+	$(DECOMPILER) $(FIRMWARE) --base-va $(BASE_VA) --output $(OUTPUT_DIR)
 
 decompile: $(OUTPUT_DIR)/firmware.nasm
 
