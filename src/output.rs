@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 
 use crate::annotations::Annotations;
 use crate::discover::{build_insn_map, padding_nop_len};
-use crate::firmware::Firmware;
+use crate::firmware::{Firmware, cstring_len};
 use crate::format::{
     SymbolMap, escape_for_nasm, format_data_word, format_instruction, label_for_va, sanitize_sym,
 };
@@ -689,7 +689,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 sym_map.auto_labels.contains(&va) || ctx.annotations.labels.contains_key(&va);
             let min_str_len = if va_is_labeled { 2 } else { 4 };
             if !looks_like_ptr {
-                if let Some(str_total_len) = scan_cstring_min(content, off, min_str_len) {
+                if let Some(str_total_len) = cstring_len(content, off, min_str_len, is_str_byte) {
                     if off + str_total_len <= len {
                         // Find first interior label that should split this string.
                         let base_va = ctx.fw.offset_to_va(off);
@@ -1579,28 +1579,6 @@ fn ext80_to_f64(exp_word: u32, mant_hi: u32, mant_lo: u32) -> f64 {
     if sign == 1 { -val } else { val }
 }
 
-/// Scan bytes at `off` for a printable C string (ASCII 0x20–0x7e plus `\t\n\r`)
-/// terminated by NUL. Returns total byte count INCLUDING the NUL when the
-/// sequence has at least `min_content_len` content bytes; otherwise None.
-fn scan_cstring_min(content: &[u8], off: usize, min_content_len: usize) -> Option<usize> {
-    let mut i = off;
-    while i < content.len() {
-        match content[i] {
-            0x00 => {
-                let content_len = i - off;
-                return if content_len >= min_content_len {
-                    Some(content_len + 1)
-                } else {
-                    None
-                };
-            }
-            0x09 | 0x0a | 0x0d | 0x20..=0x7e => i += 1,
-            _ => return None,
-        }
-    }
-    None
-}
-
 /// Like `has_label_inside` but ignores auto-labels; it only blocks on named
 /// VxWorks symbols and annotation labels. Used by EMU387_ENTRY so that
 /// spurious auto-label references inside an entry don't prevent macro emission.
@@ -1869,7 +1847,7 @@ fn collect_data_pointer_targets(
             } else {
                 // Not a firmware VA; skip cstring spans to avoid treating their
                 // printable bytes as pointer targets on subsequent 4-byte steps.
-                if let Some(str_len) = scan_cstring_min(content, off, 2) {
+                if let Some(str_len) = cstring_len(content, off, 2, is_str_byte) {
                     off += (str_len + 3) & !3;
                     continue;
                 }

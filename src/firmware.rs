@@ -71,3 +71,22 @@ impl Firmware {
         va >= BASE_VA && ((va - BASE_VA) as usize) < self.content.len()
     }
 }
+
+/// Length of the run of bytes starting at `off` that `text` accepts.
+pub fn text_run_len(content: &[u8], off: usize, text: fn(u8) -> bool) -> usize {
+    content
+        .get(off..)
+        .map_or(0, |rest| rest.iter().take_while(|&&b| text(b)).count())
+}
+
+/// Length, NUL included, of the NUL-terminated run of bytes that `text`
+/// accepts at `off`, if it has at least `min_len` bytes before the NUL.
+pub fn cstring_len(
+    content: &[u8],
+    off: usize,
+    min_len: usize,
+    text: fn(u8) -> bool,
+) -> Option<usize> {
+    let n = text_run_len(content, off, text);
+    (n >= min_len && content.get(off + n) == Some(&0)).then_some(n + 1)
+}
