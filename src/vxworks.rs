@@ -98,18 +98,13 @@ pub fn parse_symbol_table(
     let mut symbols: BTreeMap<u32, Symbol> = BTreeMap::new();
     let mut entries: BTreeMap<usize, SymtabEntry> = BTreeMap::new();
 
-    for off in (0..data.len().saturating_sub(8)).step_by(4) {
-        let name_ptr = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
-        let value = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+    for off in (0..data.len().saturating_sub(15)).step_by(4) {
+        let [name_ptr, value, type_word, last_word] = read_dwords(data, off);
 
         if let Some(name) = name_va_map.get(&name_ptr)
-            && off + 12 <= data.len()
             && value != 0
         {
-            // Type byte lives at name_ptr_offset+10 within the 16-byte entry
-            // (= off+8 for the u32 type_word, high byte = off+10).
-            let type_word = u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
-            let sym_type = ((type_word >> 16) & 0xFF) as u8;
+            let sym_type = (type_word >> 16) as u8;
             // Accept only recognized VxWorks symbol types. `value` gets no
             // range check: BSS (0x08/0x09) values are RAM addresses outside
             // the image.
@@ -117,11 +112,6 @@ pub fn parse_symbol_table(
             if !valid_type {
                 continue;
             }
-            let last_word = if off + 16 <= data.len() {
-                u32::from_le_bytes(data[off + 12..off + 16].try_into().unwrap())
-            } else {
-                0
-            };
             // by-VA map: last alias wins (for name lookups).
             symbols.insert(
                 value,
