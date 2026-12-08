@@ -228,6 +228,19 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     writeln!(out, "%%nop_end:").unwrap();
     writeln!(out, "%endmacro").unwrap();
     writeln!(out).unwrap();
+    // EXT80: Diab software-FP 80-bit extended-precision constant triplet.
+    // Memory layout: mant_lo (4B, bits 31:0), mant_hi (4B, bits 63:32,
+    // integer bit at bit31), exp_word (4B, (sign<<31)|biased_exp, bias 16383).
+    writeln!(out, "%macro EXT80 3").unwrap();
+    writeln!(out, "\tdd\t%1\t\t\t; significand low (bits 31:0)").unwrap();
+    writeln!(
+        out,
+        "\tdd\t%2\t\t\t; significand high (bits 63:32, integer bit at bit31)"
+    )
+    .unwrap();
+    writeln!(out, "\tdd\t%3\t\t\t; (sign<<31)|biased_exp (bias 16383)").unwrap();
+    writeln!(out, "%endmacro").unwrap();
+    writeln!(out).unwrap();
     // VC_ENTRY: one row of a vc_table_N structure (4 small-value dwords, terminated by -1×4).
     writeln!(out, "%macro VC_ENTRY 4").unwrap();
     writeln!(out, "\tdd\t%1, %2, %3, %4").unwrap();
@@ -274,6 +287,9 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
     // True only when the current vc_table_* symbol contains a 0xffffffff×4 sentinel row.
     // Prevents uniform-value padding blocks from being misidentified as VC_ENTRY rows.
     let mut current_sym_has_vc_sentinel = false;
+    // True when the previous data emission was a float triplet, which allows the last
+    // triplet in a run to be annotated without requiring a lookahead.
+    let mut in_float_run = false;
 
     while off < len {
         let va = ctx.fw.offset_to_va(off);
@@ -459,6 +475,13 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                 writeln!(out, "; ── data ──").unwrap();
             }
             last_was_code = false;
+            // Capture then reset float-run state. Reset here so stale `true`
+            // cannot persist across an intervening code section or across
+            // NOP/zero/VC_ENTRY `continue` paths. The captured value
+            // is passed to the triplet check so consecutive triplets are still
+            // recognized as a run.
+            let prev_in_float_run = in_float_run;
+            in_float_run = false;
 
             // SMV entry: 24-byte software management variable record.
             if let Some(entry) = smv_by_off.get(&off)
@@ -684,6 +707,64 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
                 }
             }
 
+            // 80-bit extended-precision float triplet (Diab software-FP library layout:
+            // dword0=mant_lo (bits 31:0), dword1=mant_hi (bits 63:32, integer bit at
+            // bit31), dword2=exp_word ((sign<<31)|(biased_exp & 0x7fff)).
+            // Checked before the zero-padding handler so entries with ml=0 are not
+            // consumed as zero-padding runs.
+            // Guard: require at least 2 consecutive matching triplets (lookahead) unless
+            // we are already inside a confirmed float run; this prevents false positives on
+            // isolated triplet-shaped data.
+            {
+                // Read a candidate (mant_lo, mant_hi, exp_word) triplet at `base`.
+                let read_triplet = |base: usize| -> Option<(u32, u32, u32)> {
+                    if !base.is_multiple_of(4) || base + 12 > len {
+                        return None;
+                    }
+                    if insn_map.contains_key(&(base + 4)) || insn_map.contains_key(&(base + 8)) {
+                        return None;
+                    }
+                    Some((
+                        read_u32_le(content, base),
+                        read_u32_le(content, base + 4),
+                        read_u32_le(content, base + 8),
+                    ))
+                };
+                // Normal triplet: biased-exp in range, integer bit set in mh.
+                // Bits 30:15 of exp_word must be zero; bit 31 is the sign bit;
+                // bits 14:0 are the 15-bit biased exponent (bias 16383).
+                // [0x3c01, 0x43fe] is the f64 normal exponent range (~2.2e-308 to
+                // ~1.8e308), so the value comment is never 0.
+                let is_normal = |(ml, mh, ew): (u32, u32, u32)| -> bool {
+                    let biased = ew & 0x7fff;
+                    ew & 0x7fff8000 == 0
+                        && (0x3c01..=0x43fe).contains(&biased)
+                        && mh & 0x80000000 != 0
+                        && !ctx.fw.contains_va(mh)
+                        && !ctx.fw.contains_va(ml)
+                };
+                // Zero sentinel: the 0.0 entry between the negative and positive
+                // halves of a Diab table, encoded as (0, 0, 0x00010000). Bit 16 of
+                // exp_word fails the normal guard, so match it exactly. It starts a
+                // run only when a normal triplet follows, not another sentinel.
+                let next_normal = read_triplet(off + 12).is_some_and(is_normal);
+                if let Some(t @ (ml, mh, ew)) = read_triplet(off)
+                    && (is_normal(t) || t == (0, 0, 0x0001_0000))
+                    && !has_label_inside(off, 12, ctx, &sym_map)
+                    && (prev_in_float_run || next_normal)
+                {
+                    let fval = ext80_to_f64(ew, mh, ml);
+                    writeln!(
+                        out,
+                        "\tEXT80\t0x{ml:08x}, 0x{mh:08x}, 0x{ew:08x}\t; ≈ {fval}"
+                    )
+                    .unwrap();
+                    off += 12;
+                    in_float_run = true;
+                    continue;
+                }
+            }
+
             // Zero-padding run: compress N consecutive 0x00 bytes to `times N db 0x00`.
             if content[off] == 0x00 {
                 let mut z = 1usize;
@@ -802,6 +883,20 @@ fn write_asm(ctx: &OutputContext, path: &Path) -> Result<()> {
 
 fn emit_byte(b: u8, out: &mut String) {
     writeln!(out, "\tdb\t{b:#04x}").unwrap();
+}
+
+/// Convert a 3-dword 80-bit extended-precision float (in memory: mant_lo,
+/// mant_hi, exp_word) to f64 for display in comments. Callers pass
+/// only normal values with a biased exponent in [0x3c01, 0x43fe] or the zero
+/// sentinel (zero mantissa), so denormals, infinities and NaNs never occur.
+fn ext80_to_f64(exp_word: u32, mant_hi: u32, mant_lo: u32) -> f64 {
+    // sign is at bit 31 of exp_word (Diab format: (sign<<31)|biased_exp)
+    let sign = (exp_word >> 31) & 1;
+    let biased_exp = (exp_word & 0x7fff) as i32;
+    let mantissa = ((mant_hi as u64) << 32) | (mant_lo as u64);
+    let frac = (mantissa as f64) * (2.0f64).powi(-63);
+    let val = frac * (2.0f64).powi(biased_exp - 16383);
+    if sign == 1 { -val } else { val }
 }
 
 /// Scan bytes at `off` for a printable C string (ASCII 0x20–0x7e plus `\t\n\r`)
