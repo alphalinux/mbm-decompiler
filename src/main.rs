@@ -212,6 +212,40 @@ fn main() -> Result<()> {
             }
         }
     }
+    // Protect runs of ≥ 8 consecutive 2-byte LE values with a constant
+    // non-zero high byte (e.g. 0xe000, 0xe001, …, 0xe0ff). Such tables
+    // decode as valid x86 sequences (loopne, add variants, …) but are
+    // structured data, not code. A run of one repeated byte is
+    // padding (0x90, 0xcc), which is left alone. Pairs are read at both
+    // byte alignments.
+    {
+        let content = &fw.content;
+        for phase in 0..2 {
+            let mut pairs = content[phase..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+                .peekable();
+            while let Some((start, pair)) = pairs.next() {
+                let hi = pair[1];
+                if hi == 0 {
+                    continue;
+                }
+                let mut end = start + 1;
+                let mut uniform = pair[0] == hi;
+                while let Some((_, next)) = pairs.next_if(|(_, q)| q[1] == hi) {
+                    uniform &= next[0] == hi;
+                    end += 1;
+                }
+                if end - start >= 8 && !uniform {
+                    for k in phase + 2 * start..phase + 2 * end {
+                        protected_offsets.insert(k);
+                    }
+                }
+            }
+        }
+    }
     // Protect VxWorks symbol table entries (16-byte VXSYM records).
     // The name_ptr field bytes often decode as valid x86 instructions
     // (e.g. 0x23 0xff = `and edi,edi`); discover_uncovered_code would
