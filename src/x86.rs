@@ -258,7 +258,7 @@ fn sib_byte(bytes: &[u8]) -> Option<u8> {
 /// Branch and call displacements match only when encoded at the original IP.
 pub fn nasm_re_encodes_identically(insn: &Instruction, bytes: &[u8]) -> bool {
     let ip = insn.ip();
-    if insn.code_size() == CodeSize::Code16 {
+    if insn_bits(insn) == 16 {
         let mut encoder = Encoder::new(16);
         if encoder.encode(insn, ip).is_err() {
             return false;
@@ -419,6 +419,15 @@ pub fn is_loope_or_loopne(insn: &Instruction) -> bool {
 /// Returns true if this instruction is any form of call.
 pub fn is_call(insn: &Instruction) -> bool {
     insn.mnemonic() == Mnemonic::Call
+}
+
+/// The width, 16 or 32, the instruction was decoded at.
+pub fn insn_bits(insn: &Instruction) -> u32 {
+    if insn.code_size() == CodeSize::Code16 {
+        16
+    } else {
+        32
+    }
 }
 
 /// True for jmp, call and the conditional branches: the instructions whose

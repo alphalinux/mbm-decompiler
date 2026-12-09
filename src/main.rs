@@ -153,8 +153,6 @@ fn main() -> Result<()> {
     let bootstrap_ctx = OutputContext {
         fw: &fw,
         symtab: &symtab,
-        code_offsets: &code_offsets,
-        bit16_code_offsets: &bit16_code_offsets,
         text_end_va,
         code: &bootstrap_code,
         annotations: &annotations,
@@ -191,8 +189,6 @@ fn main() -> Result<()> {
     let base = OutputContext {
         fw: &fw,
         symtab: &symtab,
-        code_offsets: &code_offsets,
-        bit16_code_offsets: &bit16_code_offsets,
         text_end_va,
         code: &code,
         annotations: &annotations,

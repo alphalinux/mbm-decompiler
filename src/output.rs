@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Output generation: firmware.nasm, firmware.lds, Makefile.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
@@ -12,14 +12,13 @@ use crate::discover::{
     CodeMap, is_emu387_entry, jump_table_base, jump_table_entries, padding_nop_len,
 };
 use crate::firmware::{
-    Firmware, bits_for, cstring_len, is_db_text_byte, is_str_byte, read_dwords, read_u32_le,
-    text_run_len,
+    Firmware, cstring_len, is_db_text_byte, is_str_byte, read_dwords, read_u32_le, text_run_len,
 };
 use crate::format::{SymbolMap, escape_for_nasm, format_instruction, label_for_va, sanitize_sym};
 use crate::vxworks::{SYM_TYPE_BSS, SymbolTable};
 use crate::x86::{
-    find_absolute_mem_ref, find_va_immediate, get_branch_target, is_bitop_reg_imm, is_branch,
-    is_call, is_conditional_branch, nasm_re_encodes_identically,
+    find_absolute_mem_ref, find_va_immediate, get_branch_target, insn_bits, is_bitop_reg_imm,
+    is_branch, is_call, is_conditional_branch, nasm_re_encodes_identically,
 };
 
 /// Fixed head of firmware.nasm: the file comment and the table macros.
@@ -28,11 +27,9 @@ const PRELUDE: &str = include_str!("prelude.nasm");
 pub struct OutputContext<'a> {
     pub fw: &'a Firmware,
     pub symtab: &'a SymbolTable,
-    pub code_offsets: &'a BTreeSet<usize>,
-    pub bit16_code_offsets: &'a BTreeSet<usize>,
     /// End of `.text`, where indirect jump and call tables end.
     pub text_end_va: u32,
-    /// The instructions at `code_offsets`.
+    /// The discovered instructions.
     pub code: &'a CodeMap,
     pub annotations: &'a Annotations,
     pub auto_labels: &'a HashSet<u32>,
@@ -416,7 +413,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             let insn_len = insn.len();
             last_was_code = true;
             last_row = Row::Other;
-            let bits = bits_for(off, ctx.bit16_code_offsets);
+            let bits = insn_bits(&insn);
             if bits != current_bits {
                 writeln!(out, "\nBITS {bits}").unwrap();
                 current_bits = bits;
@@ -436,7 +433,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     continue;
                 }
                 // NOP_JMP: `jmp short +N` where all N bytes after the jump
-                // are 0x90 NOPs already in code_offsets (gap-filled).
+                // are 0x90 NOPs that gap-filling made code.
                 // Dead labels (from discover_uncovered_code with no inbound ref)
                 // inside the span are allowed; they are absorbed by the macro.
                 if let Some(total) = nop_jmp_len(&content[off..]) {
@@ -1464,7 +1461,7 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
 
     // Data words: every 4-byte-aligned offset that does not start an instruction.
     for off in (0..content.len().saturating_sub(3)).step_by(4) {
-        if !ctx.code_offsets.contains(&off) {
+        if !ctx.code.insns.contains_key(&off) {
             let word = read_u32_le(content, off);
             if auto.contains(&word) {
                 refs.insert(word);
@@ -1657,8 +1654,8 @@ fn target_is_string_interior(ctx: &OutputContext, t_off: usize) -> bool {
 /// span covers `t_off`, the target is in the interior of that instruction and
 /// should be suppressed.
 fn target_is_insn_interior(ctx: &OutputContext, t_off: usize) -> bool {
-    let (content, is_code, code_offsets) = (&ctx.fw.content, &ctx.code.is_code, ctx.code_offsets);
-    if code_offsets.contains(&t_off) {
+    let (content, insns, is_code) = (&ctx.fw.content, &ctx.code.insns, &ctx.code.is_code);
+    if insns.contains_key(&t_off) {
         return false;
     }
     if t_off < is_code.len() && is_code[t_off] {
@@ -1675,7 +1672,7 @@ fn target_is_insn_interior(ctx: &OutputContext, t_off: usize) -> bool {
             break;
         }
         let start = t_off - lookback;
-        if code_offsets.contains(&start) {
+        if insns.contains_key(&start) {
             break;
         }
         if start < is_code.len() && is_code[start] {
@@ -1924,7 +1921,7 @@ fn collect_callers(ctx: &OutputContext) -> HashMap<u32, Vec<u32>> {
                 .push(ctx.fw.offset_to_va(off));
         }
     }
-    // code_offsets is ordered, so each caller list is already ascending.
+    // `code.insns` is ordered, so each caller list is already ascending.
     callers
 }
 

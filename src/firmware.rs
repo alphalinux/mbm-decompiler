@@ -75,16 +75,12 @@ impl Firmware {
         (!insn.is_invalid()).then_some(insn)
     }
 
-    /// `decode` at the width `bits_for` gives `off`.
+    /// `decode` as 16-bit code if `off` is in `bit16_offsets`, otherwise as
+    /// 32-bit code.
     pub fn decode_at(&self, off: usize, bit16_offsets: &BTreeSet<usize>) -> Option<Instruction> {
-        self.decode(off, bits_for(off, bit16_offsets))
+        let bits = if bit16_offsets.contains(&off) { 16 } else { 32 };
+        self.decode(off, bits)
     }
-}
-
-/// Decode width for the instruction at content offset `off`: 16 if `off`
-/// is in `bit16_offsets`, otherwise 32.
-pub fn bits_for(off: usize, bit16_offsets: &BTreeSet<usize>) -> u32 {
-    if bit16_offsets.contains(&off) { 16 } else { 32 }
 }
 
 /// True for the bytes the string heuristics treat as C-string text:
