@@ -1175,6 +1175,9 @@ enum Row {
     Float,
 }
 
+/// Labels as (VA, name) pairs, for the equ blocks.
+type Labels<'a> = Vec<(u32, &'a str)>;
+
 pub fn build_asm_string(ctx: &OutputContext) -> String {
     let mut out = String::with_capacity(64 * 1024 * 1024);
 
@@ -1197,10 +1200,16 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
     // Annotation labels outside the firmware VA range (e.g. BSS/RAM variables)
     // are substituted into code but need an `equ` definition to be resolved.
-    let mut ext_labels: Vec<(u32, &str)> = (ctx.annotations.labels.iter())
+    let (mut mmcr_labels, mut ext_labels): (Labels, Labels) = (ctx.annotations.labels.iter())
         .filter(|&(&va, _)| !ctx.fw.contains_va(va))
         .map(|(&va, name)| (va, name.as_str()))
-        .collect();
+        .partition(|&(va, _)| crate::mmcr::is_mmcr_reg(va));
+    mmcr_labels.sort_unstable();
+    emit_equ_block(
+        &mut out,
+        "AMD Elan SC520 MMCR registers (Register Set Manual, Table 1-1)",
+        &mmcr_labels,
+    );
     ext_labels.sort_unstable();
     emit_equ_block(
         &mut out,

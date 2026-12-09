@@ -15,6 +15,7 @@ mod discover;
 mod firmware;
 mod format;
 mod labels;
+mod mmcr;
 mod output;
 mod vxworks;
 mod x86;
@@ -91,7 +92,11 @@ fn main() -> Result<()> {
         symtab.plain_name_strings.len()
     );
 
-    let annotations = Annotations::load_from_dir(&args.annotations)?;
+    let mut annotations = Annotations::load_from_dir(&args.annotations)?;
+    // Name the SC520 MMCR registers, unless labels.json already does.
+    for (va, name) in mmcr::mmcr_labels() {
+        annotations.labels.entry(va).or_insert(name);
+    }
 
     let found = discover(&fw, &symtab, &annotations, args.loose);
     let code = CodeMap::new(&fw, &found.code_offsets, &found.bit16_code_offsets);
