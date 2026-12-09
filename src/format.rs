@@ -14,7 +14,7 @@ use iced_x86::{Formatter, Instruction, NasmFormatter, OpKind};
 
 use crate::vxworks::Symbol;
 use crate::x86::{
-    find_absolute_mem_ref, find_va_immediate, get_branch_target, has_memory_operand,
+    find_absolute_mem_ref, find_va_immediate, get_branch_target, has_lone_67, has_memory_operand,
     mem_operand_hint,
 };
 
@@ -92,11 +92,13 @@ impl SymbolMap<'_> {
 }
 
 /// Names that NASM rejects as bare symbol names: register names and NASM keywords.
+#[rustfmt::skip]
 const RESERVED_NAMES: &[&str] = &[
     // x86 register names
     "al", "bl", "cl", "dl", "ah", "bh", "ch", "dh", "ax", "bx", "cx", "dx", "sp", "bp", "si", "di",
     "eax", "ebx", "ecx", "edx", "esp", "ebp", "esi", "edi", "cs", "ds", "es", "fs", "gs", "ss",
-    "st", "ip", "eip", // NASM expression/address keywords
+    "st", "ip", "eip",
+    // NASM expression/address keywords
     "abs", "rel", "seg", "wrt", "strict",
     // NASM 3.x instruction mnemonics that conflict with VxWorks symbol names
     "udb",
@@ -111,21 +113,10 @@ pub fn sanitize_sym(name: &str) -> String {
     }
 }
 
-/// Format `insn` (decoded from `bytes`) as NASM syntax using iced-x86 NasmFormatter.
-///
-/// `show_branch_size=true` ensures short branches get the `short` keyword
-/// (e.g. `jle short label`) so NASM preserves the original 2-byte encoding.
-///
-/// NasmFormatter drops zero displacements from all memory operands, causing
-/// NASM to select a shorter encoding than the original. We post-process:
-///
-/// - mod=01 disp8=0  (displ_size=1, disp=0): insert `byte 0+` so NASM keeps
-///   the 3-byte mod=01 form. Skip EBP base; NASM already forces mod=01
-///   there because mod=00 rm=5 encodes [disp32], not [ebp].
-///
-/// - mod=10 disp32=0 (displ_size=4, disp=0, base present): insert `dword 0+`
-///   so NASM keeps the 6-byte mod=10 form. Skip base=None; that is absolute
-///   [disp32] addressing (mod=00 rm=5), not a zero-displaced register ref.
+/// Format `insn` (decoded from `bytes`) with iced's NasmFormatter and,
+/// unless `loose`, add what NASM needs to keep the original encoding: the
+/// `mem_operand_hint` prefix, `strict near`, and `a32` for a lone 67h.
+/// `show_branch_size` already gives short branches their `short`.
 fn format_with_nasm(insn: &Instruction, bytes: &[u8], bits: u32, loose: bool) -> String {
     thread_local! {
         static FORMATTER: RefCell<NasmFormatter> = RefCell::new({
@@ -149,9 +140,7 @@ fn format_with_nasm(insn: &Instruction, bytes: &[u8], bits: u32, loose: bool) ->
 
         // NASM uses the short form of a `near` Jcc or jmp whose target is in
         // range; `strict near` keeps the original rel32 encoding.
-        if output.contains(" near ") {
-            output = output.replace(" near ", " strict near ");
-        }
+        output = output.replace(" near ", " strict near ");
 
         // NasmFormatter omits `near` on e9 jmp, so add it here.
         if bytes.len() >= 5 && bytes[0] == 0xe9 && output.starts_with("jmp ") {
@@ -163,11 +152,12 @@ fn format_with_nasm(insn: &Instruction, bytes: &[u8], bits: u32, loose: bool) ->
         // With a memory operand NasmFormatter already emits the address-size
         // change, and a forced a32 would make NASM reorder the segment
         // override.
-        if bits == 16 {
-            let single_67 = bytes.len() >= 2 && bytes[0] == 0x67 && bytes[1] != 0x67;
-            if single_67 && !output.contains("a32") && !has_memory_operand(insn) {
-                output = format!("a32 {output}");
-            }
+        if bits == 16
+            && has_lone_67(bytes)
+            && !output.split([' ', ',']).any(|t| t == "a32")
+            && !has_memory_operand(insn)
+        {
+            output = format!("a32 {output}");
         }
     }
 
