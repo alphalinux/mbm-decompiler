@@ -39,9 +39,10 @@ pub struct OutputContext<'a> {
     /// `; dead` suffix so check_classification.py can distinguish intentional
     /// unreachable entries from real dead-label bugs.
     pub dead_entries: &'a HashSet<u32>,
-    /// When true, omit NASM encoding hints (strict, nosplit, byte/dword 0+)
-    /// and always emit instructions as text rather than raw bytes.
-    /// Output is more readable but not bit-identical on reassembly.
+    /// When true, omit NASM encoding hints and prefixes (strict, nosplit,
+    /// byte/dword 0+, a32, o16, MOV_*_ABS) and emit instructions as text
+    /// rather than raw bytes, except those with a label inside. Output is
+    /// more readable but not bit-identical on reassembly.
     pub loose_encoding: bool,
 }
 

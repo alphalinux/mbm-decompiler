@@ -14,32 +14,85 @@ pub fn decode_insn_bits(bytes: &[u8], va: u32, bits: u32) -> Instruction {
     Decoder::with_ip(bits, bytes, va as u64, DecoderOptions::NONE).decode()
 }
 
-/// True when NASM would assemble the formatted text of `bytes` (32-bit code)
-/// to a shorter opcode, immediate or prefix form. None of these depend on the
-/// SIB or displacement encoding.
-fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
-    // Case 1: MOV Sreg (`8e /r`) prefixed with 66h. NASM drops the prefix.
+/// How `format_with_nasm` makes NASM keep an opcode form that it would
+/// otherwise shorten.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpcodeHint {
+    /// Put `o16` before the instruction: MOV Sreg with a 66h prefix.
+    O16,
+    /// Put `strict <size>` before the last (immediate) operand.
+    StrictImm(&'static str),
+    /// Write the instruction as MOV_LOAD_ABS or MOV_STORE_ABS: MOV with
+    /// AL, AX or EAX and the ModRM `[disp32]` form.
+    MovAbs,
+}
+
+/// The `OpcodeHint` that keeps the encoding of `bytes` (32-bit code)
+/// through NASM, for the forms NASM would shorten that a hint can pin.
+pub fn opcode_hint(bytes: &[u8]) -> Option<OpcodeHint> {
+    // MOV Sreg (`8e /r`) prefixed with 66h. NASM drops the prefix
+    // unless it is spelled `o16`.
     if bytes.len() >= 3 && bytes[0] == 0x66 && bytes[1] == 0x8e {
-        return true;
+        return Some(OpcodeHint::O16);
     }
 
-    // Cases 2 and 4 to 7 shorten their 16-bit forms, behind a 66h prefix,
-    // the same way as their 32-bit forms.
+    // The shift, imm8 and push/ALU forms below shorten their 16-bit forms,
+    // behind a 66h prefix, the same way as their 32-bit forms.
     let op = bytes.strip_prefix(&[0x66]).unwrap_or(bytes);
     // The 66h prefix makes an operand-size immediate 16 bits.
-    let imm_len = if op.len() < bytes.len() { 2 } else { 4 };
+    let (imm_len, strict_imm) = if op.len() < bytes.len() {
+        (2, "strict word")
+    } else {
+        (4, "strict dword")
+    };
 
-    // Case 2: Shift/rotate by 1 using `c0 /r 01` (byte) or `c1 /r 01` (word/dword).
+    // Shift/rotate by 1 using `c0 /r 01` (byte) or `c1 /r 01` (word/dword).
     // NASM uses the shorter `d0 /r` / `d1 /r` form (implicit count=1),
     // e.g. `66 c1 eb 01` (SHR BX, 1) → `66 d1 eb` (3 bytes).
     if op.len() >= 3 && matches!(op[0], 0xc0 | 0xc1) && bytes.last() == Some(&0x01) {
-        return true;
+        return Some(OpcodeHint::StrictImm("strict byte"));
     }
 
-    // Case 3: MOV AL/AX/EAX, [disp32] and MOV [disp32], AL/AX/EAX, after
-    // any segment override and 66h prefix. Original uses `8a/8b/88/89 05
-    // disp32` (ModRM 05 = [disp32]); NASM assembles the compact `a0-a3
-    // moffs32` form, one byte shorter. iced round-trips the long form.
+    // MOV AL/AX/EAX, [disp32] and MOV [disp32], AL/AX/EAX, after
+    // any 66h prefix. Original uses `8a/8b/88/89 05 disp32` (ModRM 05 =
+    // [disp32]); NASM assembles the compact `a0-a3 moffs32` form, one byte
+    // shorter. iced round-trips the long form.
+    if matches!(op, [0x88..=0x8b, 0x05, ..]) {
+        return Some(OpcodeHint::MovAbs);
+    }
+
+    // `81 /r imm` or `69 /r imm` (IMUL r, r/m, imm) where the
+    // immediate fits in a signed imm8. NASM uses `83 /r ib` / `6b /r ib`.
+    // iced encoder preserves the original form.
+    if let [0x81 | 0x69, modrm @ ..] = op
+        && !modrm.is_empty()
+        && imm_fits_i8(op.get(1 + modrm_len(modrm)..), imm_len)
+    {
+        return Some(OpcodeHint::StrictImm(strict_imm));
+    }
+
+    // `push imm` (68) and the EAX-form ALU ops (05/0d/15/1d/25/2d/
+    // 35/3d: ADD/OR/ADC/SBB/AND/SUB/XOR/CMP) where the immediate fits in a
+    // signed imm8. NASM uses `6a ib` / `83 /r ib`.
+    if let [opc, ..] = op
+        && (*opc == 0x68 || opc & 0xc7 == 0x05)
+        && imm_fits_i8(op.get(1..), imm_len)
+    {
+        return Some(OpcodeHint::StrictImm(strict_imm));
+    }
+    None
+}
+
+/// True when NASM would assemble the formatted text of `bytes` (32-bit
+/// code) to a shorter opcode, immediate or prefix form, even with the
+/// `opcode_hint` applied. None of these depend on the SIB or displacement
+/// encoding.
+fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
+    if opcode_hint(bytes).is_some() {
+        return false;
+    }
+    // MOV AL/AX/EAX with [disp32] behind a segment override: the
+    // MOV_*_ABS macros take no segment.
     let p = bytes
         .iter()
         .take_while(|b| SEG_PREFIXES.contains(b))
@@ -49,30 +102,12 @@ fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
         return true;
     }
 
-    // Case 4: `81 /r imm` or `69 /r imm` (IMUL r, r/m, imm) where the
-    // immediate fits in a signed imm8. NASM uses `83 /r ib` / `6b /r ib`.
-    // iced encoder preserves the original form.
-    if let [0x81 | 0x69, modrm @ ..] = op
-        && !modrm.is_empty()
-        && imm_fits_i8(op.get(1 + modrm_len(modrm)..), imm_len)
-    {
-        return true;
-    }
+    let op = bytes.strip_prefix(&[0x66]).unwrap_or(bytes);
 
-    // Case 5: `push imm` (68) and the EAX-form ALU ops (05/0d/15/1d/25/2d/
-    // 35/3d: ADD/OR/ADC/SBB/AND/SUB/XOR/CMP) where the immediate fits in a
-    // signed imm8. NASM uses `6a ib` / `83 /r ib`.
-    if let [opc, ..] = op
-        && (*opc == 0x68 || opc & 0xc7 == 0x05)
-        && imm_fits_i8(op.get(1..), imm_len)
-    {
-        return true;
-    }
-
-    // ModRM fields of the register-operand forms in cases 6 and 7.
+    // ModRM fields of the two register-operand forms below.
     let (op_mod, op_reg) = op.get(1).map_or((0, 0), |&m| (m >> 6, (m >> 3) & 7));
 
-    // Case 6: INC/DEC/PUSH r32 via `ff /0` / `ff /1` / `ff /6` (2-byte ModRM form)
+    // INC/DEC/PUSH r32 via `ff /0` / `ff /1` / `ff /6` (2-byte ModRM form)
     // where the operand is a register (mod=11). NASM in BITS 32 uses the 1-byte
     // short opcodes: `40+rd` (INC), `48+rd` (DEC), `50+rd` (PUSH).
     // 16-bit variants with 66h prefix: 3 bytes → 2 bytes.
@@ -80,14 +115,14 @@ fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
         return true;
     }
 
-    // Case 7: MOV r/m32, imm32 via `c7 /0` (6 bytes) where operand is a register (mod=11).
+    // MOV r/m32, imm32 via `c7 /0` (6 bytes) where operand is a register (mod=11).
     // NASM uses the shorter `b8+rd imm32` form (5 bytes).
     // 16-bit variant: `66 c7 /0 mod=11` (5 bytes) → `66 b8+rd imm16` (4 bytes).
     if op.first() == Some(&0xc7) && op_mod == 3 && op_reg == 0 {
         return true;
     }
 
-    // Case 8: address-size prefix (0x67) before an instruction that has no explicit
+    // Address-size prefix (0x67) before an instruction that has no explicit
     // memory operand. The iced decoder loses the 0x67 (no Instruction field for it),
     // so NasmFormatter cannot emit it and NASM assembles without it.
     // Segment overrides need no case here: NasmFormatter emits them with
@@ -141,8 +176,8 @@ fn imm_fits_i8(imm: Option<&[u8]>, len: usize) -> bool {
 /// operand of `insn` (32-bit code).
 ///
 /// A zero disp8 on a base register keeps its byte through `format_with_nasm`'s
-/// `[byte 0+reg]`, so it is not listed here. A zero disp32 still matches
-/// Case 4.
+/// `[byte 0+reg]`, so it is not listed here. A zero disp32 still shortens
+/// to disp8.
 fn nasm_shortens_address(bytes: &[u8], insn: &Instruction) -> bool {
     if !has_memory_operand(insn) {
         return false;
@@ -152,17 +187,17 @@ fn nasm_shortens_address(bytes: &[u8], insn: &Instruction) -> bool {
     let scale = insn.memory_index_scale();
     let disp8 = i8::try_from(insn.memory_displacement32() as i32).is_ok();
 
-    // Case 1: [reg*2+disp32] -> [reg+reg*1+disp8] when disp fits int8.
+    // [reg*2+disp32] -> [reg+reg*1+disp8] when disp fits int8.
     if base == Register::None && index != Register::None && scale == 2 && disp8 {
         return true;
     }
 
-    // Case 2: [reg*1+disp32] -> [reg+disp] without SIB.
+    // [reg*1+disp32] -> [reg+disp] without SIB.
     if base == Register::None && index != Register::None && scale == 1 {
         return true;
     }
 
-    // Case 3: redundant SIB: index=ESP/no-index (SIB.index=4), base not ESP,
+    // Redundant SIB: index=ESP/no-index (SIB.index=4), base not ESP,
     // not [disp32].
     if base != Register::None
         && base != Register::ESP
@@ -172,7 +207,7 @@ fn nasm_shortens_address(bytes: &[u8], insn: &Instruction) -> bool {
         return true;
     }
 
-    // Case 4: [base + disp32] where disp32 fits in a signed byte.
+    // [base + disp32] where disp32 fits in a signed byte.
     // NASM uses mod=01 (disp8) instead of mod=10 (disp32).
     base != Register::None && insn.memory_displ_size() == 4 && disp8
 }
@@ -281,7 +316,8 @@ pub fn nasm_re_encodes_identically(insn: &Instruction, bytes: &[u8]) -> bool {
 
     // Reject anything NASM would shorten. nosplit pins the address form, so
     // only opcode and immediate shortening applies to it.
-    if nasm_shortens_opcode(bytes) || (!nosplit && nasm_shortens_address(bytes, insn)) {
+    let opcode_shortens = nasm_shortens_opcode(bytes);
+    if opcode_shortens || (!nosplit && nasm_shortens_address(bytes, insn)) {
         return false;
     }
     let mut enc = Encoder::new(32);
@@ -489,32 +525,35 @@ pub fn find_absolute_mem_ref(
 
 #[cfg(test)]
 mod tests {
-    use super::{nasm_shortens_opcode, sib_byte};
+    use super::{nasm_shortens_opcode, opcode_hint, sib_byte};
 
     #[test]
     fn shortens() {
         let cases: &[&[u8]] = &[
-            &[0x66, 0x8e, 0xd8],                               // 1: mov ds, ax
-            &[0xc1, 0xe0, 0x01],                               // 2: shl eax, 1
-            &[0x66, 0xc1, 0xeb, 0x01],                         // 2: shr bx, 1
-            &[0x8b, 0x05, 0x00, 0x10, 0x20, 0x00],             // 3: mov eax, [0x201000]
-            &[0x2e, 0x66, 0x89, 0x05, 0x00, 0x10, 0x20, 0x00], // 3: mov cs:[..], ax
-            &[0x66, 0x81, 0xc0, 0x05, 0x00],                   // 4: add ax, 5
-            &[0x66, 0x81, 0x04, 0x24, 0x05, 0x00],             // 4: add word [esp], 5
-            &[0x66, 0x81, 0x04, 0x25, 0, 0, 0, 0, 0x05, 0x00], // 4: SIB disp32
-            &[0x68, 0x05, 0x00, 0x00, 0x00],                   // 5: push 5
-            &[0x05, 0x7f, 0x00, 0x00, 0x00],                   // 6: add eax, 127
-            &[0x81, 0xc3, 0xff, 0xff, 0xff, 0xff],             // 7: add ebx, -1
-            &[0x69, 0xc0, 0x10, 0x00, 0x00, 0x00],             // 7: imul eax, eax, 16
-            &[0xff, 0xc0],                                     // 8: inc eax
-            &[0x66, 0xff, 0xc8],                               // 8: dec ax
-            &[0xff, 0xf3],                                     // 8: push ebx
-            &[0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00],             // 9: mov eax, 1
-            &[0x66, 0xc7, 0xc0, 0x01, 0x00],                   // 9: mov ax, 1
-            &[0x67, 0x90],                                     // 10: a16 nop
+            &[0x66, 0x8e, 0xd8],                               // o16: mov ds, ax
+            &[0xc1, 0xe0, 0x01],                               // shift 1: shl eax, 1
+            &[0x66, 0xc1, 0xeb, 0x01],                         // shift 1: shr bx, 1
+            &[0x8b, 0x05, 0x00, 0x10, 0x20, 0x00],             // mov abs: mov eax, [0x201000]
+            &[0x2e, 0x66, 0x89, 0x05, 0x00, 0x10, 0x20, 0x00], // mov abs: mov cs:[..], ax
+            &[0x66, 0x81, 0xc0, 0x05, 0x00],                   // imm8: add ax, 5
+            &[0x66, 0x81, 0x04, 0x24, 0x05, 0x00],             // imm8: add word [esp], 5
+            &[0x66, 0x81, 0x04, 0x25, 0, 0, 0, 0, 0x05, 0x00], // imm8: SIB disp32
+            &[0x68, 0x05, 0x00, 0x00, 0x00],                   // imm8: push 5
+            &[0x05, 0x7f, 0x00, 0x00, 0x00],                   // imm8: add eax, 127
+            &[0x81, 0xc3, 0xff, 0xff, 0xff, 0xff],             // imm8: add ebx, -1
+            &[0x69, 0xc0, 0x10, 0x00, 0x00, 0x00],             // imm8: imul eax, eax, 16
+            &[0xff, 0xc0],                                     // short reg: inc eax
+            &[0x66, 0xff, 0xc8],                               // short reg: dec ax
+            &[0xff, 0xf3],                                     // short reg: push ebx
+            &[0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00],             // mov reg: mov eax, 1
+            &[0x66, 0xc7, 0xc0, 0x01, 0x00],                   // mov reg: mov ax, 1
+            &[0x67, 0x90],                                     // a16: a16 nop
         ];
         for bytes in cases {
-            assert!(nasm_shortens_opcode(bytes), "{bytes:02x?}");
+            assert!(
+                nasm_shortens_opcode(bytes) || opcode_hint(bytes).is_some(),
+                "{bytes:02x?}"
+            );
         }
     }
 
@@ -538,7 +577,10 @@ mod tests {
             &[0x67, 0x8b, 0x00],                               // mov eax, [bx+si]
         ];
         for bytes in cases {
-            assert!(!nasm_shortens_opcode(bytes), "{bytes:02x?}");
+            assert!(
+                !nasm_shortens_opcode(bytes) && opcode_hint(bytes).is_none(),
+                "{bytes:02x?}"
+            );
         }
     }
 

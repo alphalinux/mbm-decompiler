@@ -50,6 +50,33 @@ VXSYM_BSS	equ 0x00090000
 	times %1 nop
 %%nop_end:
 %endmacro
+; MOV_LOAD_ABS reg, addr / MOV_STORE_ABS addr, reg: mov between AL, AX
+; or EAX and [addr] in the ModRM [disp32] form (8a/8b/88/89 05). From the
+; mov text NASM always assembles the moffs form (a0-a3), one byte shorter.
+%macro MOV_LOAD_ABS 2
+%ifidni %1, al
+	db	0x8a, 0x05
+%elifidni %1, ax
+	db	0x66, 0x8b, 0x05
+%elifidni %1, eax
+	db	0x8b, 0x05
+%else
+%error "MOV_LOAD_ABS: the register must be al, ax or eax"
+%endif
+	dd	%2
+%endmacro
+%macro MOV_STORE_ABS 2
+%ifidni %2, al
+	db	0x88, 0x05
+%elifidni %2, ax
+	db	0x66, 0x89, 0x05
+%elifidni %2, eax
+	db	0x89, 0x05
+%else
+%error "MOV_STORE_ABS: the register must be al, ax or eax"
+%endif
+	dd	%1
+%endmacro
 %macro STUB_FUNC 0
 	push	ebp
 	mov	ebp, esp
@@ -222,4 +249,3 @@ VXSYM_BSS	equ 0x00090000
 %macro OCP_ENTRY 2
 	dd	%1, 0, %2
 %endmacro
-

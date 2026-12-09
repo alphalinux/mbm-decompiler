@@ -176,7 +176,7 @@ def line_for(addr):
 _LABEL_RE = re.compile(r"^[A-Za-z_.@][\w.$@]*:")
 PAD_MACROS = {"NOP2", "NOP3", "NOP4", "NOP6", "NOP7", "NOP_JMP", "nop"}
 # Macros that expand to instructions, so their lines stay "insn".
-CODE_MACROS = {"STUB_FUNC"}
+CODE_MACROS = {"STUB_FUNC", "MOV_LOAD_ABS", "MOV_STORE_ABS"}
 
 
 def data_macros(path):

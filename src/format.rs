@@ -14,8 +14,8 @@ use iced_x86::{Formatter, Instruction, NasmFormatter, OpKind};
 
 use crate::vxworks::Symbol;
 use crate::x86::{
-    find_absolute_mem_ref, find_va_immediate, get_branch_target, has_lone_67, has_memory_operand,
-    mem_operand_hint,
+    OpcodeHint, find_absolute_mem_ref, find_va_immediate, get_branch_target, has_lone_67,
+    has_memory_operand, mem_operand_hint, opcode_hint,
 };
 
 pub struct SymbolMap<'a> {
@@ -159,9 +159,52 @@ fn format_with_nasm(insn: &Instruction, bytes: &[u8], bits: u32, loose: bool) ->
         {
             output = format!("a32 {output}");
         }
+
+        if bits == 32
+            && let Some(hint) = opcode_hint(bytes)
+        {
+            output = apply_opcode_hint(&output, hint);
+        }
     }
 
     output
+}
+
+/// `text`, an instruction as NasmFormatter writes it, with `hint`
+/// applied.
+fn apply_opcode_hint(text: &str, hint: OpcodeHint) -> String {
+    match hint {
+        OpcodeHint::O16 => format!("o16 {text}"),
+        OpcodeHint::StrictImm(strict) => {
+            // The immediate is the last operand: after the last comma, or
+            // the only operand of push.
+            let Some(i) = text.rfind(',').or_else(|| text.find(' ')) else {
+                return text.to_string();
+            };
+            let (head, imm) = text.split_at(i + 1);
+            // NasmFormatter may already give the size, as in `push dword 0x10`.
+            let sized = ["byte ", "word ", "dword "]
+                .iter()
+                .any(|s| imm.starts_with(s));
+            if sized {
+                format!("{head}strict {imm}")
+            } else {
+                format!("{head}{strict} {imm}")
+            }
+        }
+        OpcodeHint::MovAbs => {
+            let operands = text
+                .strip_prefix("mov ")
+                .unwrap_or(text)
+                .replace(['[', ']'], "");
+            let mnemonic = if text.contains("],") {
+                "MOV_STORE_ABS"
+            } else {
+                "MOV_LOAD_ABS"
+            };
+            format!("{mnemonic} {operands}")
+        }
+    }
 }
 
 /// Format a single instruction for NASM output.
