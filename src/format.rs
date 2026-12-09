@@ -20,7 +20,7 @@ use crate::x86::{
 
 pub struct SymbolMap<'a> {
     pub by_va: &'a BTreeMap<u32, Symbol>,
-    pub labels: &'a std::collections::HashMap<u32, String>,
+    pub labels: &'a HashMap<u32, String>,
     /// Auto-generated `L_0x...` labels: branch, call, immediate, memory
     /// operand and data pointer targets.
     pub auto_labels: &'a HashSet<u32>,
@@ -30,7 +30,7 @@ pub struct SymbolMap<'a> {
     pub plain_name_strings: &'a HashMap<u32, String>,
 }
 
-impl<'a> SymbolMap<'a> {
+impl SymbolMap<'_> {
     pub fn name_for(&self, va: u32) -> Option<String> {
         if let Some(l) = self.labels.get(&va) {
             return Some(sanitize_sym(l));
@@ -38,16 +38,22 @@ impl<'a> SymbolMap<'a> {
         if let Some(s) = self.by_va.get(&va) {
             return Some(sanitize_sym(&s.name));
         }
-        if let Some(n) = self.name_strings.get(&va) {
-            return Some(format!("Lstr_{va:08x}_{}", sanitize_sym(n)));
-        }
-        if let Some(n) = self.plain_name_strings.get(&va) {
+        if let Some(n) = self
+            .name_strings
+            .get(&va)
+            .or_else(|| self.plain_name_strings.get(&va))
+        {
             return Some(format!("Lstr_{va:08x}_{}", sanitize_sym(n)));
         }
         if self.auto_labels.contains(&va) {
             return Some(label_for_va(va));
         }
         None
+    }
+
+    /// `name_for(va)`, or `va` as zero-padded hex when it has no name.
+    pub fn name_or_hex(&self, va: u32) -> String {
+        self.name_for(va).unwrap_or_else(|| format!("{va:#010x}"))
     }
 
     pub fn is_known_va(&self, va: u32) -> bool {
@@ -208,14 +214,6 @@ fn align_operands(text: &str) -> String {
     }
 }
 
-/// Format a `dd` data word, substituting a symbol name if the value is a known VA.
-pub fn format_data_word(_va: u32, value: u32, sym: &SymbolMap) -> String {
-    if let Some(name) = sym.name_for(value) {
-        return format!("\tdd\t{name}");
-    }
-    format!("\tdd\t{value:#010x}")
-}
-
 /// Canonical auto-generated label for an unlabeled VA.
 pub fn label_for_va(va: u32) -> String {
     format!("L_{va:#010x}")
@@ -252,19 +250,9 @@ pub fn escape_for_nasm(bytes: &[u8]) -> String {
 
 /// Replace the first occurrence of a hex immediate value in `s` with
 /// `replacement`, skipping occurrences inside `[...]` brackets.
-/// Tries zero-padded 8-digit and short forms, both lower- and uppercase.
+/// Tries the zero-padded 8-digit form, then the short one.
 fn replace_hex_imm(s: &str, va: u32, replacement: &str) -> String {
-    let lower = format!("{va:#010x}");
-    let upper = format!("{va:#010X}");
-    let short_lower = format!("{va:#x}");
-    let short_upper = format!("{va:#X}");
-
-    for needle in &[
-        lower.as_str(),
-        upper.as_str(),
-        short_lower.as_str(),
-        short_upper.as_str(),
-    ] {
+    for needle in &hex_needles(va) {
         if let Some(result) = replace_outside_brackets(s, needle, replacement) {
             return result;
         }
@@ -275,22 +263,18 @@ fn replace_hex_imm(s: &str, va: u32, replacement: &str) -> String {
 /// Replace the first spelling of `va` in `op_str` with `replacement`,
 /// bracketed or not.
 fn replace_hex_va(op_str: &str, va: u32, replacement: &str) -> String {
-    let lower = format!("{va:#010x}");
-    let upper = format!("{va:#010X}");
-    let short_lower = format!("{va:#x}");
-    let short_upper = format!("{va:#X}");
-
-    for needle in &[
-        lower.as_str(),
-        upper.as_str(),
-        short_lower.as_str(),
-        short_upper.as_str(),
-    ] {
-        if op_str.contains(needle) {
+    for needle in &hex_needles(va) {
+        if op_str.contains(needle.as_str()) {
             return op_str.replacen(needle, replacement, 1);
         }
     }
     op_str.to_string()
+}
+
+/// The spellings of `va` NasmFormatter may produce: zero-padded and short.
+/// The formatter is configured for lowercase hex.
+fn hex_needles(va: u32) -> [String; 2] {
+    [format!("{va:#010x}"), format!("{va:#x}")]
 }
 
 /// Find and replace the first occurrence of `needle` in `s` that is NOT
