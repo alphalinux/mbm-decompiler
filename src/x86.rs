@@ -5,6 +5,9 @@ use iced_x86::{
     CodeSize, Decoder, DecoderOptions, Encoder, Instruction, Mnemonic, OpKind, Register,
 };
 
+/// The segment override prefixes: ES, CS, SS, DS, FS and GS.
+const SEG_PREFIXES: [u8; 6] = [0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65];
+
 /// Decode one instruction from `bytes` at virtual address `va` using the given bit-width.
 /// Returns an invalid instruction (insn.is_invalid() == true) on failure.
 pub fn decode_insn_bits(bytes: &[u8], va: u32, bits: u32) -> Instruction {
@@ -20,9 +23,11 @@ fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
         return true;
     }
 
-    // Cases 2, 8 and 9 shorten their 16-bit forms, behind a 66h prefix, the
-    // same way as their 32-bit forms.
+    // Cases 2 and 4 to 7 shorten their 16-bit forms, behind a 66h prefix,
+    // the same way as their 32-bit forms.
     let op = bytes.strip_prefix(&[0x66]).unwrap_or(bytes);
+    // The 66h prefix makes an operand-size immediate 16 bits.
+    let imm_len = if op.len() < bytes.len() { 2 } else { 4 };
 
     // Case 2: Shift/rotate by 1 using `c0 /r 01` (byte) or `c1 /r 01` (word/dword).
     // NASM uses the shorter `d0 /r` / `d1 /r` form (implicit count=1),
@@ -37,67 +42,37 @@ fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
     // moffs32` form, one byte shorter. iced round-trips the long form.
     let p = bytes
         .iter()
-        .take_while(|b| matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65))
+        .take_while(|b| SEG_PREFIXES.contains(b))
         .count();
     let p = p + usize::from(bytes.get(p) == Some(&0x66));
     if matches!(bytes.get(p..p + 2), Some([0x88..=0x8b, 0x05])) {
         return true;
     }
 
-    // Case 4: `66 81 /r imm16` where imm16 fits in a signed imm8.
-    // NASM promotes to `66 83 /r imm8` (one byte shorter).
+    // Case 4: `81 /r imm` or `69 /r imm` (IMUL r, r/m, imm) where the
+    // immediate fits in a signed imm8. NASM uses `83 /r ib` / `6b /r ib`.
     // iced encoder preserves the original form.
-    // Minimum is 5 bytes: 66 81 ModRM imm16 (mod=3 register form).
-    if bytes.len() >= 5 && bytes[0] == 0x66 && bytes[1] == 0x81 {
-        let imm_off = 2 + modrm_len(&bytes[2..]);
-        if let Some(&[lo, hi]) = bytes.get(imm_off..imm_off + 2)
-            && (-128..=127).contains(&i16::from_le_bytes([lo, hi]))
-        {
-            return true;
-        }
-    }
-
-    // Case 5: `push imm32` (opcode 0x68) where imm32 fits in a signed imm8.
-    // NASM uses the 2-byte `6a imm8` form, saving 3 bytes.
-    if bytes.len() >= 5 && bytes[0] == 0x68 {
-        let imm32 = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-        if (-128..=127).contains(&imm32) {
-            return true;
-        }
-    }
-
-    // Case 6: EAX-specific ALU opcodes (ADD/OR/ADC/SBB/AND/SUB/XOR/CMP EAX, imm32)
-    // where imm32 fits in a signed imm8. NASM uses `83 /r imm8` (3 bytes) instead
-    // of the 5-byte EAX-specific form, saving 2 bytes.
-    // Opcodes: 05(ADD), 0d(OR), 15(ADC), 1d(SBB), 25(AND), 2d(SUB), 35(XOR), 3d(CMP)
-    if bytes.len() >= 5
-        && matches!(
-            bytes[0],
-            0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d
-        )
+    if let [0x81 | 0x69, modrm @ ..] = op
+        && !modrm.is_empty()
+        && imm_fits_i8(op.get(1 + modrm_len(modrm)..), imm_len)
     {
-        let imm32 = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-        if (-128..=127).contains(&imm32) {
-            return true;
-        }
+        return true;
     }
 
-    // Case 7: `81 /r imm32` or `69 /r imm32` (IMUL r, r/m, imm32) where imm32
-    // fits in a signed imm8. NASM uses `83 /r imm8` / `6b /r imm8` (3 bytes shorter).
-    // iced encoder preserves the original form.
-    if bytes.len() >= 6 && matches!(bytes[0], 0x81 | 0x69) {
-        let imm_off = 1 + modrm_len(&bytes[1..]);
-        if let Some(&imm) = bytes.get(imm_off..).and_then(|b| b.first_chunk::<4>())
-            && (-128..=127).contains(&i32::from_le_bytes(imm))
-        {
-            return true;
-        }
+    // Case 5: `push imm` (68) and the EAX-form ALU ops (05/0d/15/1d/25/2d/
+    // 35/3d: ADD/OR/ADC/SBB/AND/SUB/XOR/CMP) where the immediate fits in a
+    // signed imm8. NASM uses `6a ib` / `83 /r ib`.
+    if let [opc, ..] = op
+        && (*opc == 0x68 || opc & 0xc7 == 0x05)
+        && imm_fits_i8(op.get(1..), imm_len)
+    {
+        return true;
     }
 
-    // ModRM fields of the register-operand forms in cases 8 and 9.
+    // ModRM fields of the register-operand forms in cases 6 and 7.
     let (op_mod, op_reg) = op.get(1).map_or((0, 0), |&m| (m >> 6, (m >> 3) & 7));
 
-    // Case 8: INC/DEC/PUSH r32 via `ff /0` / `ff /1` / `ff /6` (2-byte ModRM form)
+    // Case 6: INC/DEC/PUSH r32 via `ff /0` / `ff /1` / `ff /6` (2-byte ModRM form)
     // where the operand is a register (mod=11). NASM in BITS 32 uses the 1-byte
     // short opcodes: `40+rd` (INC), `48+rd` (DEC), `50+rd` (PUSH).
     // 16-bit variants with 66h prefix: 3 bytes → 2 bytes.
@@ -105,14 +80,14 @@ fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
         return true;
     }
 
-    // Case 9: MOV r/m32, imm32 via `c7 /0` (6 bytes) where operand is a register (mod=11).
+    // Case 7: MOV r/m32, imm32 via `c7 /0` (6 bytes) where operand is a register (mod=11).
     // NASM uses the shorter `b8+rd imm32` form (5 bytes).
     // 16-bit variant: `66 c7 /0 mod=11` (5 bytes) → `66 b8+rd imm16` (4 bytes).
     if op.first() == Some(&0xc7) && op_mod == 3 && op_reg == 0 {
         return true;
     }
 
-    // Case 10: address-size prefix (0x67) before an instruction that has no explicit
+    // Case 8: address-size prefix (0x67) before an instruction that has no explicit
     // memory operand. The iced decoder loses the 0x67 (no Instruction field for it),
     // so NasmFormatter cannot emit it and NASM assembles without it.
     // Segment overrides need no case here: NasmFormatter emits them with
@@ -152,6 +127,16 @@ fn modrm_len(bytes: &[u8]) -> usize {
     1 + usize::from(has_sib) + disp_len
 }
 
+/// True if `imm`, the bytes from an immediate onward, starts with a
+/// little-endian `len`-byte (2 or 4) value that fits in a signed imm8.
+fn imm_fits_i8(imm: Option<&[u8]>, len: usize) -> bool {
+    match imm.and_then(|b| b.get(..len)) {
+        Some(&[lo, hi]) => i8::try_from(i16::from_le_bytes([lo, hi])).is_ok(),
+        Some(&[a, b, c, d]) => i8::try_from(i32::from_le_bytes([a, b, c, d])).is_ok(),
+        _ => false,
+    }
+}
+
 /// True when NASM would pick a shorter addressing form for the memory
 /// operand of `insn` (32-bit code).
 ///
@@ -165,7 +150,7 @@ fn nasm_shortens_address(bytes: &[u8], insn: &Instruction) -> bool {
     let base = insn.memory_base();
     let index = insn.memory_index();
     let scale = insn.memory_index_scale();
-    let disp8 = (-128..=127).contains(&(insn.memory_displacement32() as i32));
+    let disp8 = i8::try_from(insn.memory_displacement32() as i32).is_ok();
 
     // Case 1: [reg*2+disp32] -> [reg+reg*1+disp8] when disp fits int8.
     if base == Register::None && index != Register::None && scale == 2 && disp8 {
@@ -236,10 +221,9 @@ pub fn mem_operand_hint(insn: &Instruction) -> Option<&'static str> {
 /// one- or two-byte opcode: elsewhere the byte it reads is not a ModRM.
 /// None under a 67h prefix, since 16-bit addressing has no SIB byte.
 fn sib_byte(bytes: &[u8]) -> Option<u8> {
-    const PREFIXES: &[u8] = &[
-        0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3,
-    ];
-    let p = bytes.iter().take_while(|b| PREFIXES.contains(b)).count();
+    let is_prefix =
+        |b: &&u8| SEG_PREFIXES.contains(b) || matches!(b, 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3);
+    let p = bytes.iter().take_while(is_prefix).count();
     if bytes[..p].contains(&0x67) {
         return None;
     }
@@ -334,20 +318,13 @@ pub fn nasm_re_encodes_identically(insn: &Instruction, bytes: &[u8]) -> bool {
     match bytes {
         // 0x82 is an undocumented alias for 0x80; NASM assembles 0x80.
         [0x82, ..] => return false,
-        // 66h-prefixed EAX-form ALU op (05/0d/.../3d) with an imm16 that fits
-        // in a signed imm8: NASM picks `66 83 /r imm8`, same length.
-        [0x66, opc, lo, hi, ..]
-            if opc & 0xc7 == 0x05 && (-128..=127).contains(&i16::from_le_bytes([*lo, *hi])) =>
-        {
-            return false;
-        }
         // FXCH as `df c8+i`, and the undocumented fstp st(i) aliases
         // `df d0+i` and `df d8+i`: NASM uses `d9 c8+i` and `dd d8+i`.
         [0xdf, 0xc8..=0xdf, ..] => return false,
         // movsx eax, ax and movsx ax, al: NASM assembles cwde and cbw.
         [0x0f, 0xbf, 0xc0] | [0x66, 0x0f, 0xbe, 0xc0] => return false,
         // Segment prefix before FWAIT: NASM assembles `seg wait` as 9b, seg.
-        [0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65, 0x9b, ..] => return false,
+        [p, 0x9b, ..] if SEG_PREFIXES.contains(p) => return false,
         _ => {}
     }
 
@@ -472,12 +449,7 @@ pub fn is_bitop_reg_imm(insn: &Instruction) -> bool {
 pub fn find_va_immediate(insn: &Instruction, is_firmware_va: impl Fn(u32) -> bool) -> Option<u32> {
     // Branches/calls are handled by get_branch_target, not here. Comparison
     // and test instructions use immediates as numeric values.
-    if is_conditional_branch(insn)
-        || matches!(
-            insn.mnemonic(),
-            Mnemonic::Call | Mnemonic::Jmp | Mnemonic::Cmp | Mnemonic::Test
-        )
-    {
+    if is_branch(insn) || matches!(insn.mnemonic(), Mnemonic::Cmp | Mnemonic::Test) {
         return None;
     }
     immediates(insn).find(|&v| is_firmware_va(v))
