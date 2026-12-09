@@ -194,39 +194,9 @@ fn discover(
         32,
     ));
 
-    // Extend code coverage into inter-function alignment-NOP gaps.
-    // Boundaries are: named symbols, already-discovered code offsets, and
-    // auto-label targets (VA-immediates, data pointers); the last category
-    // is the one that catches NOP padding before non-branch label sites.
-    let mut boundary_offsets: BTreeSet<usize> = symbols
-        .keys()
-        .filter_map(|&va| fw.va_to_offset(va))
-        .collect();
-    boundary_offsets.extend(&code_offsets);
-
-    // Bootstrap auto-labels from the pre-fill code_offsets; they serve only as
-    // gap-fill boundaries and are recomputed after the fill.
-    let bootstrap_code = CodeMap::new(fw, &code_offsets, &bit16_code_offsets);
-    let (bootstrap_labels, _) = compute_auto_labels(&OutputContext::new(
-        fw,
-        symtab,
-        text_end_va,
-        &bootstrap_code,
-        annotations,
-        loose,
-    ));
-    boundary_offsets.extend(
-        bootstrap_labels
-            .iter()
-            .filter_map(|&va| fw.va_to_offset(va)),
-    );
-
-    discover::fill_padding_gaps(
-        fw,
-        &mut code_offsets,
-        &boundary_offsets,
-        &bit16_code_offsets,
-    );
+    let code = follow_function_pointers(fw, &mut code_offsets, &bit16_code_offsets, text_end_va);
+    let ctx = OutputContext::new(fw, symtab, text_end_va, &code, annotations, loose);
+    fill_padding(&ctx, &mut code_offsets, &bit16_code_offsets);
 
     println!("Code offsets discovered: {}", code_offsets.len());
 
@@ -236,6 +206,54 @@ fn discover(
         bit16_code_offsets,
         uncovered_entries,
     }
+}
+
+/// Follow function pointers into code that neither control flow nor the
+/// linear scan reached, until no new ones turn up. Returns the code map of
+/// the final `code_offsets`.
+fn follow_function_pointers(
+    fw: &Firmware,
+    code_offsets: &mut BTreeSet<usize>,
+    bit16_code_offsets: &BTreeSet<usize>,
+    text_end_va: u32,
+) -> CodeMap {
+    let mut pointed_entries = 0;
+    let code = loop {
+        let code = CodeMap::new(fw, code_offsets, bit16_code_offsets);
+        let entries = discover::pointed_to_functions(fw, &code, bit16_code_offsets, text_end_va);
+        if entries.is_empty() {
+            break code;
+        }
+        pointed_entries += entries.len();
+        let before = code_offsets.len();
+        code_offsets.extend(discover::discover_code(fw, entries, text_end_va, 32));
+        // An entry that decodes to nothing new would come back every pass.
+        if code_offsets.len() == before {
+            break code;
+        }
+    };
+    println!("Function pointer entry points found: {pointed_entries}");
+    code
+}
+
+/// Extend code coverage into the alignment NOPs between functions. A gap
+/// ends at a named symbol, a code offset or an auto-label target (a VA
+/// immediate or data pointer); the last is what stops the fill before NOP
+/// padding at a label that nothing branches to. The auto-labels come from
+/// `ctx`, the code before the fill, and are recomputed after it.
+fn fill_padding(
+    ctx: &OutputContext,
+    code_offsets: &mut BTreeSet<usize>,
+    bit16_code_offsets: &BTreeSet<usize>,
+) {
+    let fw = ctx.fw;
+    let (bootstrap_labels, _) = compute_auto_labels(ctx);
+    let boundary_offsets: BTreeSet<usize> = (ctx.symtab.symbols.keys())
+        .chain(&bootstrap_labels)
+        .filter_map(|&va| fw.va_to_offset(va))
+        .chain(code_offsets.iter().copied())
+        .collect();
+    discover::fill_padding_gaps(fw, code_offsets, &boundary_offsets, bit16_code_offsets);
 }
 
 /// Settle the auto-labels and dead-entry marks for the final code map and

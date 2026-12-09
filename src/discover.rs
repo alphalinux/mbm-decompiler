@@ -14,7 +14,8 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use crate::firmware::{Firmware, cstring_len, is_str_byte, read_dwords, read_u32_le, text_run_len};
 use crate::vxworks::SymbolTable;
 use crate::x86::{
-    get_branch_target, is_block_terminator, is_branch, is_conditional_branch, is_loope_or_loopne,
+    get_branch_target, immediates, is_block_terminator, is_branch, is_conditional_branch,
+    is_loope_or_loopne,
 };
 
 /// True if the 32-bit `insn` at `off` never appears in compiled C code, so
@@ -622,6 +623,44 @@ pub fn discover_uncovered_code(
     }
 
     entries
+}
+
+/// `push ebp; mov ebp,esp`, the frame prologue that compiled C functions in
+/// the image start with.
+const FRAME_PROLOGUE: [u8; 3] = [0x55, 0x89, 0xe5];
+
+/// Function pointers that control flow never reaches: `.text` VAs held in an
+/// instruction immediate (a `push` of a taskSpawn entry, a `mov` of a
+/// callback) or in an aligned data dword (a handler table), whose bytes are
+/// not yet code and start with `FRAME_PROLOGUE`. `discover_uncovered_code`
+/// misses such a function when it runs past `MAX_INSNS` before its first
+/// `ret`, or when it touches protected bytes.
+pub fn pointed_to_functions(
+    fw: &Firmware,
+    code: &CodeMap,
+    bit16_offsets: &BTreeSet<usize>,
+    text_end_va: u32,
+) -> Vec<u32> {
+    let content = &fw.content;
+    let is_code = &code.is_code;
+    let mut targets: BTreeSet<u32> = (code.insns.iter())
+        .filter(|&(off, insn)| !bit16_offsets.contains(off) && !is_branch(insn))
+        .flat_map(|(_, insn)| immediates(insn))
+        .collect();
+    targets.extend(
+        (0..content.len().saturating_sub(3))
+            .step_by(4)
+            .filter(|&off| !is_code[off..off + 4].contains(&true))
+            .map(|off| read_u32_le(content, off)),
+    );
+    targets
+        .into_iter()
+        .filter(|&va| va < text_end_va)
+        .filter(|&va| {
+            fw.va_to_offset(va)
+                .is_some_and(|off| !is_code[off] && content[off..].starts_with(&FRAME_PROLOGUE))
+        })
+        .collect()
 }
 
 /// What a byte of the `discover_uncovered_code` coverage map holds.
