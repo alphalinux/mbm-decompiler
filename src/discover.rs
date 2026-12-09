@@ -7,10 +7,11 @@
 //! also discovered.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 
 use iced_x86::{Instruction, Mnemonic};
 
-use crate::firmware::{Firmware, cstring_len, is_str_byte, read_dwords, read_u32_le};
+use crate::firmware::{Firmware, cstring_len, is_str_byte, read_dwords, read_u32_le, text_run_len};
 use crate::vxworks::{SYM_TYPE_TEXT, Symbol, SymtabEntry, is_text_data_symbol};
 use crate::x86::{
     get_branch_target, is_block_terminator, is_call, is_conditional_branch, is_loope_or_loopne,
@@ -219,13 +220,13 @@ pub fn fill_padding_gaps(
 ) {
     let len = fw.content.len();
 
-    // Flat coverage bitmap: O(1) contains check, avoids repeated BTree lookups.
+    // Instruction starts, known and added: O(1) lookups instead of BTree ones.
     let mut coverage = vec![false; len];
     for &off in code_offsets.iter() {
         coverage[off] = true;
     }
 
-    let mut extra: HashSet<usize> = HashSet::new();
+    let mut extra: Vec<usize> = Vec::new();
 
     // Forward pass: scan every code instruction; after block terminators, look
     // for a NOP-only gap up to the next boundary.
@@ -242,7 +243,7 @@ pub fn fill_padding_gaps(
         }
 
         let gap_start = off + insn.len();
-        if gap_start >= len || coverage[gap_start] || extra.contains(&gap_start) {
+        if gap_start >= len || coverage[gap_start] {
             continue;
         }
 
@@ -265,6 +266,9 @@ pub fn fill_padding_gaps(
             cur += glen;
         }
         if cur == gap_end {
+            for &o in &gap_offs {
+                coverage[o] = true;
+            }
             extra.extend(gap_offs);
         }
     }
@@ -279,9 +283,7 @@ pub fn fill_padding_gaps(
         loop {
             let found = (1..=cur.min(2 + MAX_NOP_JMP_SKIP)).rev().find(|&nlen| {
                 let start = cur - nlen;
-                !coverage[start]
-                    && !extra.contains(&start)
-                    && padding_nop_len(&fw.content[start..cur]) == nlen
+                !coverage[start] && padding_nop_len(&fw.content[start..cur]) == nlen
             });
             match found {
                 Some(nlen) => {
@@ -298,6 +300,9 @@ pub fn fill_padding_gaps(
             && let Some(insn) = fw.decode_at(prev, bit16_offsets)
         {
             nop_offs.retain(|&o| o >= prev + insn.len());
+        }
+        for &o in &nop_offs {
+            coverage[o] = true;
         }
         extra.extend(nop_offs);
     }
@@ -325,33 +330,42 @@ pub fn is_emu387_entry(fw: &Firmware, off: usize) -> bool {
     is_mnemonic && d[1] > 0 && d[1] < 0x1000 && d[2] & 0xf000_0000 != 0 && d[3] != 0
 }
 
-/// Content offsets that `discover_uncovered_code` must never classify as
-/// code: data whose bytes happen to decode as a plausible instruction run.
+/// Shortest unterminated printable run that `protected_offsets` protects.
+const MIN_STRING_LEN: usize = 8;
+
+/// Byte map of the content offsets that `discover_uncovered_code` must never
+/// classify as code: data whose bytes happen to decode as a plausible
+/// instruction run.
 pub fn protected_offsets(
     fw: &Firmware,
     symbols: &BTreeMap<u32, Symbol>,
     symtab_entries: &BTreeMap<usize, SymtabEntry>,
     name_strings: &HashMap<u32, String>,
     plain_name_strings: &HashMap<u32, String>,
-) -> HashSet<usize> {
+) -> Vec<bool> {
+    let content = &fw.content;
+    let len = content.len();
+    let mut protected = vec![false; len];
+    let mut protect = |r: Range<usize>| {
+        let end = r.end.min(len);
+        if r.start < end {
+            protected[r.start..end].fill(true);
+        }
+    };
+
     // VxWorks name strings: ASCII symbol name bytes decode as 8+
     // valid x86 instructions (e.g. `_ctable_verbose` → arpl/insb/jcc/…) and
     // the heuristic would misclassify them without this guard.
-    let mut protected_offsets: HashSet<usize> = HashSet::new();
     for (&va, name) in name_strings {
         // Format: underscore + name + NUL
         if let Some(off) = fw.va_to_offset(va) {
-            for k in 0..(1 + name.len() + 1) {
-                protected_offsets.insert(off + k);
-            }
+            protect(off..off + 1 + name.len() + 1);
         }
     }
     for (&va, name) in plain_name_strings {
         // Format: name + NUL
         if let Some(off) = fw.va_to_offset(va) {
-            for k in 0..(name.len() + 1) {
-                protected_offsets.insert(off + k);
-            }
+            protect(off..off + name.len() + 1);
         }
     }
     // Protect C-string literals referenced as data pointers anywhere in the
@@ -361,108 +375,52 @@ pub fn protected_offsets(
     // discover_uncovered_code to misclassify them as unreachable code.
     // Scan every 4-byte window for firmware-range values that point to
     // null-terminated printable-ASCII strings (at least 2 chars before the NUL).
-    for off in 0..fw.content.len().saturating_sub(3) {
-        let word = read_u32_le(&fw.content, off);
-        if let Some(str_off) = fw.va_to_offset(word) {
-            let str_bytes = &fw.content[str_off..];
-            let mut char_count = 0usize;
-            let mut is_cstring = true;
-            for &b in str_bytes {
-                if b == 0 {
-                    break;
-                }
-                if b == b'\n' || b == b'\r' || b == b'\t' || (0x20..=0x7e).contains(&b) {
-                    char_count += 1;
-                } else {
-                    is_cstring = false;
-                    break;
-                }
-            }
-            if is_cstring && char_count >= 2 {
-                for k in 0..=(char_count) {
-                    protected_offsets.insert(str_off + k);
-                }
-            }
+    for off in 0..len.saturating_sub(3) {
+        if let Some(str_off) = fw.va_to_offset(read_u32_le(content, off))
+            && let Some(n) = cstring_len(content, str_off, 2, is_str_byte)
+        {
+            protect(str_off..str_off + n);
         }
     }
-    // Protect any run of ≥ 8 consecutive printable-ASCII bytes (including
-    // \t\r\n), regardless of the terminator. Such byte sequences (e.g.
-    // "Copyright 1984-1996 Wind River Systems, Inc.") decode as 8+ valid x86
-    // instructions and would otherwise be misclassified as unreachable code.
-    {
-        const MIN_STRING_LEN: usize = 8;
-        let mut str_start = 0usize;
-        let mut in_string = false;
-        let content = &fw.content;
-        for off in 0..=content.len() {
-            let b = if off < content.len() {
-                content[off]
-            } else {
-                0x00
-            };
-            let is_str_byte = b == b'\n' || b == b'\r' || b == b'\t' || (0x20..=0x7e).contains(&b);
-            if is_str_byte {
-                if !in_string {
-                    str_start = off;
-                    in_string = true;
-                }
-            } else {
-                if in_string {
-                    let str_len = off - str_start;
-                    if str_len >= MIN_STRING_LEN {
-                        // Protect the string bytes; also protect a trailing NUL.
-                        let end = if b == 0x00 { off + 1 } else { off };
-                        for k in str_start..end {
-                            protected_offsets.insert(k);
-                        }
-                    }
-                }
-                in_string = false;
-            }
+    // Protect any run of MIN_STRING_LEN or more printable-ASCII bytes
+    // (including \t\r\n), regardless of the terminator, plus a trailing NUL.
+    // Such byte sequences (e.g. "Copyright 1984-1996 Wind River Systems,
+    // Inc.") decode as 8+ valid x86 instructions and would otherwise be
+    // misclassified as unreachable code.
+    let mut off = 0;
+    while off < len {
+        let n = text_run_len(content, off, is_str_byte);
+        if n >= MIN_STRING_LEN {
+            protect(off..off + n + usize::from(content.get(off + n) == Some(&0)));
         }
+        off += n.max(1);
     }
     // Protect runs of ≥ 3 consecutive 4-byte-aligned firmware VA values.
     // Such arrays (switch/dispatch jump tables) decode as short "instructions"
     // (clc, pop ss, adc al, …) but are data; classifying them as code causes
     // wrong instruction boundaries and size mismatches in the output.
-    {
-        let content = &fw.content;
-        let mut i = 0usize;
-        while i + 4 <= content.len() {
-            let word = read_u32_le(content, i);
-            if fw.contains_va(word) {
-                let run_start = i;
-                let mut j = i + 4;
-                while j + 4 <= content.len() {
-                    let w2 = read_u32_le(content, j);
-                    if fw.contains_va(w2) {
-                        j += 4;
-                    } else {
-                        break;
-                    }
-                }
-                // A switch's `jmp [reg*4 + table]` ends in the table's own VA, and
-                // padding to the table may be the 4-byte NOP `8d 74 26 00`, which
-                // reads as a VA too. Neither is a table entry: keep them out.
-                let mut start = run_start;
-                while start < j {
-                    let v = u32::from_le_bytes(content[start..start + 4].try_into().unwrap());
-                    let into_run = (fw.offset_to_va(start + 4)..fw.offset_to_va(j)).contains(&v);
-                    if !into_run && padding_nop_len(&content[start..start + 4]) != 4 {
-                        break;
-                    }
-                    start += 4;
-                }
-                if (j - start) / 4 >= 3 {
-                    for k in start..j {
-                        protected_offsets.insert(k);
-                    }
-                }
-                i = j;
-            } else {
-                i += 4;
-            }
+    let mut i = 0;
+    while i + 4 <= len {
+        let mut j = i;
+        while j + 4 <= len && fw.contains_va(read_u32_le(content, j)) {
+            j += 4;
         }
+        // A switch's `jmp [reg*4 + table]` ends in the table's own VA, and
+        // padding to the table may be the 4-byte NOP `8d 74 26 00`, which
+        // reads as a VA too. Neither is a table entry: keep them out.
+        let mut start = i;
+        while start < j {
+            let v = read_u32_le(content, start);
+            let into_run = (fw.offset_to_va(start + 4)..fw.offset_to_va(j)).contains(&v);
+            if !into_run && padding_nop_len(&content[start..start + 4]) != 4 {
+                break;
+            }
+            start += 4;
+        }
+        if j - start >= 3 * 4 {
+            protect(start..j);
+        }
+        i = j.max(i + 4);
     }
     // Protect runs of ≥ 8 consecutive 2-byte LE values with a constant
     // non-zero high byte (e.g. 0xe000, 0xe001, …, 0xe0ff). Such tables
@@ -470,31 +428,26 @@ pub fn protected_offsets(
     // structured data, not code. A run of one repeated byte is
     // padding (0x90, 0xcc), which is left alone. Pairs are read at both
     // byte alignments.
-    {
-        let content = &fw.content;
-        for phase in 0..2 {
-            let mut pairs = content[phase..]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .enumerate()
-                .peekable();
-            while let Some((start, pair)) = pairs.next() {
-                let hi = pair[1];
-                if hi == 0 {
-                    continue;
-                }
-                let mut end = start + 1;
-                let mut uniform = pair[0] == hi;
-                while let Some((_, next)) = pairs.next_if(|(_, q)| q[1] == hi) {
-                    uniform &= next[0] == hi;
-                    end += 1;
-                }
-                if end - start >= 8 && !uniform {
-                    for k in phase + 2 * start..phase + 2 * end {
-                        protected_offsets.insert(k);
-                    }
-                }
+    for phase in 0..2 {
+        let mut pairs = content[phase..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .peekable();
+        while let Some((start, pair)) = pairs.next() {
+            let hi = pair[1];
+            if hi == 0 {
+                continue;
+            }
+            let mut end = start + 1;
+            let mut uniform = pair[0] == hi;
+            while let Some((_, next)) = pairs.next_if(|(_, q)| q[1] == hi) {
+                uniform &= next[0] == hi;
+                end += 1;
+            }
+            if end - start >= 8 && !uniform {
+                protect(phase + 2 * start..phase + 2 * end);
             }
         }
     }
@@ -503,42 +456,37 @@ pub fn protected_offsets(
     // (e.g. 0x23 0xff = `and edi,edi`); discover_uncovered_code would
     // misclassify whole entries as unreachable code without this guard.
     for &off in symtab_entries.keys() {
-        for k in 0..16 {
-            protected_offsets.insert(off + k);
-        }
+        protect(off..off + 16);
     }
     // Protect emu387 instruction emulator dispatch table entries (16-byte EMU387_ENTRY records).
     // Layout: {mnemonic_ptr, opcode, flags, mask}. The flags dword (e.g.
     // 0x40000000 = bytes 00 00 00 40) and mask dword decode as valid
     // instructions; without protection discover_uncovered_code classifies
     // the entry as code and blocks the EMU387_ENTRY macro emitter.
-    for off in (0..fw.content.len().saturating_sub(15)).step_by(4) {
+    for off in (0..len.saturating_sub(15)).step_by(4) {
         if is_emu387_entry(fw, off) {
-            protected_offsets.extend(off..off + 16);
+            protect(off..off + 16);
         }
     }
     // Protect non-TEXT data symbol regions, _vt$* vtable regions, and C++
     // static data members (_ClassName$memberName). All of these have bytes
     // that decode as 8+ valid x86 instructions but are not real code.
     // Protect each such symbol's region [sym_va, next_sym_va).
-    {
-        let sym_vas: Vec<u32> = symbols.keys().copied().collect();
-        for (i, &va) in sym_vas.iter().enumerate() {
-            let sym = &symbols[&va];
-            if sym.sym_type == SYM_TYPE_TEXT && !is_text_data_symbol(&sym.name) {
-                continue;
-            }
-            let Some(start_off) = fw.va_to_offset(va) else {
-                continue;
-            };
-            let end_off = sym_vas
-                .get(i + 1)
-                .and_then(|&next_va| fw.va_to_offset(next_va))
-                .unwrap_or(fw.content.len());
-            protected_offsets.extend(start_off..end_off);
+    let mut syms = symbols.iter().peekable();
+    while let Some((&va, sym)) = syms.next() {
+        if sym.sym_type == SYM_TYPE_TEXT && !is_text_data_symbol(&sym.name) {
+            continue;
         }
+        let Some(start_off) = fw.va_to_offset(va) else {
+            continue;
+        };
+        let end_off = syms
+            .peek()
+            .and_then(|&(&next_va, _)| fw.va_to_offset(next_va))
+            .unwrap_or(len);
+        protect(start_off..end_off);
     }
-    protected_offsets
+    protected
 }
 
 /// Scan uncovered byte spans for unreachable 32-bit code via linear disassembly.
@@ -557,7 +505,7 @@ pub fn discover_uncovered_code(
     fw: &Firmware,
     code_offsets: &mut BTreeSet<usize>,
     bit16_offsets: &BTreeSet<usize>,
-    protected_offsets: &HashSet<usize>,
+    protected: &[bool],
 ) -> Vec<u32> {
     const MIN_INSNS: usize = 8;
     const MAX_INSNS: usize = 256;
@@ -675,8 +623,7 @@ pub fn discover_uncovered_code(
 
         // Reject if any byte in the run is protected or overlaps existing code.
         let overlaps_protected = run.iter().any(|&(start, insn_len)| {
-            (start..start + insn_len)
-                .any(|b| protected_offsets.contains(&b) || (b != start && coverage[b] != 0))
+            (start..start + insn_len).any(|b| protected[b] || (b != start && coverage[b] != 0))
         });
 
         if accepted && !overlaps_protected {
