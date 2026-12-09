@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Output generation: firmware.nasm, firmware.lds, Makefile.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
@@ -180,56 +180,76 @@ fn emit_raw_with_syms(
     let imm_va = find_va_immediate(insn, |v| sym.is_known_va(v));
     let addr_va = mem_va.or(imm_va);
 
-    let va_pos: Option<usize> = addr_va.and_then(|va| {
-        let bytes = va.to_le_bytes();
-        slice.windows(4).position(|w| w == bytes)
+    let field = addr_va.and_then(|va| {
+        let pos = slice.windows(4).position(|w| w == va.to_le_bytes())?;
+        Some((va, pos))
     });
 
-    let mut first_line = true;
-    let emit_comment = |line: &mut String, cmt: &str| {
-        if !cmt.is_empty() {
-            write!(line, "  ; {cmt}").unwrap();
-        }
+    // The comment goes on the first line.
+    let mut comment = (!comment.is_empty()).then(|| format!("  ; {comment}"));
+    let mut line = |text: String| {
+        writeln!(out, "{text}{}", comment.take().unwrap_or_default()).unwrap();
     };
-
-    if let Some(pos) = va_pos {
-        let va = addr_va.unwrap();
-        let sym_name = sym.name_or_hex(va);
-
-        if pos > 0 {
-            let hex: Vec<String> = slice[..pos].iter().map(|b| format!("{b:#04x}")).collect();
-            let mut line = format!("\tdb\t{}", hex.join(", "));
-            if first_line {
-                emit_comment(&mut line, comment);
-                first_line = false;
+    match field {
+        Some((va, pos)) => {
+            if pos > 0 {
+                line(db_line(&slice[..pos]));
             }
-            writeln!(out, "{line}").unwrap();
-        }
-        {
-            let mut line = format!("\tdd\t{sym_name}");
-            if first_line {
-                emit_comment(&mut line, comment);
-                first_line = false;
+            line(format!("\tdd\t{}", sym.name_or_hex(va)));
+            if pos + 4 < slice.len() {
+                line(db_line(&slice[pos + 4..]));
             }
-            writeln!(out, "{line}").unwrap();
         }
-        if pos + 4 < slice.len() {
-            let hex: Vec<String> = slice[pos + 4..]
-                .iter()
-                .map(|b| format!("{b:#04x}"))
-                .collect();
-            let mut line = format!("\tdb\t{}", hex.join(", "));
-            if first_line {
-                emit_comment(&mut line, comment);
-            }
-            writeln!(out, "{line}").unwrap();
-        }
-    } else {
-        let hex: Vec<String> = slice.iter().map(|b| format!("{b:#04x}")).collect();
-        let mut line = format!("\tdb\t{}", hex.join(", "));
-        emit_comment(&mut line, comment);
-        writeln!(out, "{line}").unwrap();
+        None => line(db_line(slice)),
     }
+}
+
+/// Total length of a jmp-over-NOP (`eb N` then N 0x90 bytes, N > 0) at the
+/// start of `bytes`.
+fn nop_jmp_len(bytes: &[u8]) -> Option<usize> {
+    let [0xeb, n, rest @ ..] = bytes else {
+        return None;
+    };
+    let n = *n as usize;
+    (n > 0 && rest.get(..n)?.iter().all(|&b| b == 0x90)).then_some(2 + n)
+}
+
+/// Length of the run of `content[off]` bytes starting at `off`, stopping
+/// before an offset that starts an instruction, carries a label or an
+/// annotation comment, starts a VXSYM entry, or satisfies `stop`.
+fn byte_run_len(
+    ctx: &OutputContext,
+    sym_map: &SymbolMap,
+    insn_map: &BTreeMap<usize, usize>,
+    off: usize,
+    stop: impl Fn(usize) -> bool,
+) -> usize {
+    let content = &ctx.fw.content;
+    let byte = content[off];
+    1 + (off + 1..content.len())
+        .take_while(|&next| {
+            content[next] == byte
+                && !insn_map.contains_key(&next)
+                && !sym_map.is_known_va(ctx.fw.offset_to_va(next))
+                && ctx.annotations.comment(ctx.fw.offset_to_va(next)).is_none()
+                && !ctx.symtab.entries.contains_key(&next)
+                && !stop(next)
+        })
+        .count()
+}
+
+/// A `db` directive listing `bytes` in hex, without the newline.
+fn db_line(bytes: &[u8]) -> String {
+    let hex: Vec<String> = bytes.iter().map(|b| format!("{b:#04x}")).collect();
+    format!("\tdb\t{}", hex.join(", "))
+}
+
+/// The name in a fixed-size, NUL-padded name field: the bytes before the
+/// first NUL, if each satisfies `name_byte` and only NULs follow.
+fn padded_name(field: &[u8], name_byte: impl Fn(u8) -> bool) -> Option<&[u8]> {
+    let nul = field.iter().position(|&b| b == 0)?;
+    let (name, pad) = field.split_at(nul);
+    (name.iter().all(|&b| name_byte(b)) && pad.iter().all(|&b| b == 0)).then_some(name)
 }
 
 /// Emit `name equ va` for each symbol under a `; heading` comment, names
@@ -378,32 +398,8 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 };
                 writeln!(out, "; xref: {}{}", shown.join(", "), tail).unwrap();
             }
-
-            writeln!(out, "global\t{name}").unwrap();
-            writeln!(out, "{name}:").unwrap();
-        } else if sym_map.auto_labels.contains(&va) {
-            // Branch target: use annotation label if present, else auto-generate.
-            let name = sym_map.name_for(va).unwrap_or_else(|| label_for_va(va));
-            if ctx.dead_entries.contains(&va) {
-                writeln!(out, "{}:  ; dead", name).unwrap();
-            } else {
-                writeln!(out, "{}:", name).unwrap();
-            }
-        } else if let Some(name) = ctx.annotations.labels.get(&va) {
-            // Annotation-label-only VA (not a VxWorks symbol, not an auto label):
-            // still needs its definition emitted.
-            writeln!(out, "{}:", sanitize_sym(name)).unwrap();
-        } else if let Some(lbl) = sym_map.name_for(va) {
-            // Name string label (the only kind left): emit here so the label is
-            // defined even when has_label_inside prevents the .asciz emitter
-            // from running.
-            writeln!(out, "{lbl}:").unwrap();
         }
-
-        // ── Annotation comment ─────────────────────────────────────────────
-        if let Some(cmt) = ctx.annotations.comment(va) {
-            writeln!(out, "\t; {cmt}").unwrap();
-        }
+        emit_label(&mut out, ctx, &sym_map, va);
 
         if let Some(&insn_len) = insn_map.get(&off) {
             let bits = bits_for(off, ctx.bit16_code_offsets);
@@ -428,20 +424,15 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 // are 0x90 NOPs already in code_offsets (gap-filled).
                 // Dead labels (from discover_uncovered_code with no inbound ref)
                 // inside the span are allowed; they are absorbed by the macro.
-                if let [0xeb, n] = slice {
-                    let n = *n as usize;
-                    let total = 2 + n;
+                if let Some(total) = nop_jmp_len(&content[off..]) {
                     let has_live_label_inside = (1..total).any(|k| {
                         let va = va + k as u32;
                         sym_map.is_known_va(va) && !ctx.dead_entries.contains(&va)
                     });
-                    if n > 0
-                        && off + total <= content.len()
-                        && !has_live_label_inside
-                        && content[off + 2..off + total].iter().all(|&b| b == 0x90)
+                    if !has_live_label_inside
                         && (off + 2..off + total).all(|o| insn_map.contains_key(&o))
                     {
-                        writeln!(out, "\tNOP_JMP {n}").unwrap();
+                        writeln!(out, "\tNOP_JMP {}", total - 2).unwrap();
                         off += total;
                         last_was_code = true;
                         continue;
@@ -496,24 +487,15 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // to the byte-at-a-time loop the inner BFS instruction might extend past
             // the outer boundary, consuming bytes from the next instruction.
             for k in 0..insn_len {
-                let inner_va = ctx.fw.offset_to_va(off + k);
+                // The label at k=0 was already emitted by the top-of-loop block.
                 if k > 0 {
-                    // The label at k=0 was already emitted by the top-of-loop block.
-                    if let Some(s) = ctx.symtab.symbols.get(&inner_va) {
-                        let raw_name = ctx.annotations.function_name(inner_va, &s.name);
-                        let name = sanitize_sym(raw_name);
-                        writeln!(out, "\nglobal\t{name}").unwrap();
-                        writeln!(out, "{name}:").unwrap();
-                    } else if let Some(lname) = ctx.annotations.labels.get(&inner_va) {
-                        writeln!(out, "{}:", sanitize_sym(lname)).unwrap();
-                    } else if sym_map.auto_labels.contains(&inner_va) {
-                        writeln!(out, "{}:", label_for_va(inner_va)).unwrap();
+                    let inner_va = va + k as u32;
+                    if ctx.symtab.symbols.contains_key(&inner_va) {
+                        writeln!(out).unwrap();
                     }
-                    if let Some(cmt) = ctx.annotations.comment(inner_va) {
-                        writeln!(out, "\t; {cmt}").unwrap();
-                    }
+                    emit_label(&mut out, ctx, &sym_map, inner_va);
                 }
-                emit_byte(content[off + k], &mut out);
+                writeln!(out, "{}", db_line(&content[off + k..=off + k])).unwrap();
             }
             off += insn_len;
             last_was_code = true;
@@ -962,20 +944,14 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     let d2 = read_u32_le(content, off + 8);
                     let d3 = read_u32_le(content, off + 12);
                     let name_field = &content[off + 16..off + 32];
-                    let valid_name = name_field.iter().position(|&b| b == 0).is_some_and(|nul| {
-                        name_field[..nul]
-                            .iter()
-                            .all(|&b| (0x20..=0x7e).contains(&b))
-                            && name_field[nul + 1..].iter().all(|&b| b == 0)
-                    });
+                    let name = padded_name(name_field, |b| (0x20..=0x7e).contains(&b));
                     // Unnamed: first 4 bytes are a raw value, bytes 4..16 all zero.
-                    let valid_raw = !valid_name && name_field[4..].iter().all(|&b| b == 0);
-                    if valid_name || valid_raw {
+                    let valid_raw = name.is_none() && name_field[4..].iter().all(|&b| b == 0);
+                    if name.is_some() || valid_raw {
                         let base_va = ctx.fw.offset_to_va(off);
                         emit_inner_label_equs(&mut out, &sym_map, base_va, 32);
-                        if valid_name {
-                            let nul = name_field.iter().position(|&b| b == 0).unwrap();
-                            let name = escape_for_nasm(&name_field[..nul]);
+                        if let Some(name) = name {
+                            let name = escape_for_nasm(name);
                             writeln!(out, "\tSDR_ENTRY\t{magic:#010x}, {d1:#010x}, {d2:#010x}, {d3:#010x}, {name}").unwrap();
                         } else {
                             let val = read_u32_le(name_field, 0);
@@ -993,19 +969,12 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 let magic = read_u32_le(content, off);
                 if magic == 0x01015aa5 {
                     let name_field = &content[off + 48..off + 64];
-                    let valid_name = name_field.iter().position(|&b| b == 0).is_some_and(|nul| {
-                        name_field[..nul]
-                            .iter()
-                            .all(|&b| (0x20..=0x7e).contains(&b))
-                            && name_field[nul + 1..].iter().all(|&b| b == 0)
-                    });
-                    if valid_name {
+                    if let Some(name) = padded_name(name_field, |b| (0x20..=0x7e).contains(&b)) {
                         let base_va = ctx.fw.offset_to_va(off);
                         emit_inner_label_equs(&mut out, &sym_map, base_va, 64);
                         let dwords: Vec<u32> =
                             (1..12).map(|i| read_u32_le(content, off + i * 4)).collect();
-                        let nul = name_field.iter().position(|&b| b == 0).unwrap();
-                        let name = escape_for_nasm(&name_field[..nul]);
+                        let name = escape_for_nasm(name);
                         write!(out, "\tLM80_ENTRY\t").unwrap();
                         for d in &dwords {
                             write!(out, "{d:#010x}, ").unwrap();
@@ -1026,19 +995,14 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             {
                 let base_offset = read_u32_le(content, off);
                 let name_field = &content[off + 4..off + 24];
-                let valid_name = name_field[0] > 0x20
-                    && name_field[0] <= 0x7e
-                    && name_field.iter().position(|&b| b == 0).is_some_and(|nul| {
-                        name_field[..nul].iter().all(|&b| b > 0x20 && b <= 0x7e)
-                            && name_field[nul + 1..].iter().all(|&b| b == 0)
-                    });
-                if valid_name {
+                if let Some(name) = padded_name(name_field, |b| (0x21..=0x7e).contains(&b))
+                    && !name.is_empty()
+                {
                     let type_ = read_u32_le(content, off + 24);
                     let size_mask = read_u32_le(content, off + 28);
                     let base_va = ctx.fw.offset_to_va(off);
                     emit_inner_label_equs(&mut out, &sym_map, base_va, 32);
-                    let nul = name_field.iter().position(|&b| b == 0).unwrap();
-                    let name = escape_for_nasm(&name_field[..nul]);
+                    let name = escape_for_nasm(name);
                     writeln!(out, "\tFL_DIR_ENTRY\t{base_offset:#010x}, {type_:#010x}, {size_mask:#010x}, {name}").unwrap();
                     off += 32;
                     continue;
@@ -1289,24 +1253,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         && ctx.fw.contains_va(read_u32_le(content, off)))
                     && !dword_fits_dd(off, ctx, &sym_map)
                 {
-                    let mut z = 1usize;
-                    loop {
-                        let next = off + z;
-                        if next >= len || content[next] != 0x90 {
-                            break;
-                        }
-                        if insn_map.contains_key(&next) {
-                            break;
-                        }
-                        let nva = ctx.fw.offset_to_va(next);
-                        if sym_map.is_known_va(nva) {
-                            break;
-                        }
-                        if ctx.symtab.entries.contains_key(&next) {
-                            break;
-                        }
-                        z += 1;
-                    }
+                    let z = byte_run_len(ctx, &sym_map, &insn_map, off, |_| false);
                     if z == 1 {
                         writeln!(out, "\tnop").unwrap();
                     } else {
@@ -1337,18 +1284,12 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     }
                 }
                 // jmp-over-NOP: `eb N` followed by N 0x90 bytes.
-                if let [0xeb, n, ..] = &content[off..] {
-                    let n = *n as usize;
-                    let total = 2 + n;
-                    if n > 0
-                        && off + total <= len
-                        && content[off + 2..off + total].iter().all(|&b| b == 0x90)
-                        && !has_label_inside(off, total, ctx, &sym_map)
-                    {
-                        writeln!(out, "\tNOP_JMP {n}").unwrap();
-                        off += total;
-                        continue;
-                    }
+                if let Some(total) = nop_jmp_len(&content[off..])
+                    && !has_label_inside(off, total, ctx, &sym_map)
+                {
+                    writeln!(out, "\tNOP_JMP {}", total - 2).unwrap();
+                    off += total;
+                    continue;
                 }
             }
 
@@ -1476,37 +1417,17 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
             // Zero-padding run: compress N consecutive 0x00 bytes to `times N db 0x00`.
             if content[off] == 0x00 {
-                let mut z = 1usize;
-                loop {
-                    let next = off + z;
-                    if next >= len || content[next] != 0x00 {
-                        break;
-                    }
-                    if insn_map.contains_key(&next) {
-                        break;
-                    }
+                let z = byte_run_len(ctx, &sym_map, &insn_map, off, |next| {
+                    // Stop before FPU float constant targets and 4-byte-aligned
+                    // firmware VA pointers; their low bytes may be 0x00 but they
+                    // are not part of a zero-padding run.
                     let nva = ctx.fw.offset_to_va(next);
-                    if sym_map.is_known_va(nva) {
-                        break;
-                    }
-                    if ctx.symtab.entries.contains_key(&next) {
-                        break;
-                    }
-                    // Stop before FPU float constant targets; their low bytes may be
-                    // 0x00 but they are not part of a zero-padding run.
-                    if fpu_f64_addrs.contains(&nva) || fpu_f32_addrs.contains(&nva) {
-                        break;
-                    }
-                    // Stop before a 4-byte-aligned dword that is a firmware VA pointer;
-                    // its low byte may be 0x00 but it is not part of the zero run.
-                    if next.is_multiple_of(4) && next + 4 <= len {
-                        let w = read_u32_le(content, next);
-                        if ctx.fw.contains_va(w) {
-                            break;
-                        }
-                    }
-                    z += 1;
-                }
+                    fpu_f64_addrs.contains(&nva)
+                        || fpu_f32_addrs.contains(&nva)
+                        || (next.is_multiple_of(4)
+                            && next + 4 <= len
+                            && ctx.fw.contains_va(read_u32_le(content, next)))
+                });
                 if z >= 4 {
                     if off.is_multiple_of(4) {
                         // Emit aligned portion as dd 0x00000000, remainder as db.
@@ -1584,8 +1505,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     batch.push(content[next_off]);
                     k += 1;
                 }
-                let hex: Vec<String> = batch.iter().map(|b| format!("{b:#04x}")).collect();
-                writeln!(out, "\tdb\t{}", hex.join(", ")).unwrap();
+                writeln!(out, "{}", db_line(&batch)).unwrap();
                 off += batch.len();
             }
         }
@@ -1710,8 +1630,25 @@ fn dword_fits_dd(off: usize, ctx: &OutputContext, sym_map: &SymbolMap) -> bool {
         })
 }
 
-fn emit_byte(b: u8, out: &mut String) {
-    writeln!(out, "\tdb\t{b:#04x}").unwrap();
+/// Emit the label defined at `va`, if any, and its annotation comment. A
+/// VxWorks symbol is declared `global`; any other name comes from
+/// `name_for` and is marked `; dead` when it is in `dead_entries`.
+fn emit_label(out: &mut String, ctx: &OutputContext, sym_map: &SymbolMap, va: u32) {
+    if let Some(sym) = ctx.symtab.symbols.get(&va) {
+        let name = sanitize_sym(ctx.annotations.function_name(va, &sym.name));
+        writeln!(out, "global\t{name}").unwrap();
+        writeln!(out, "{name}:").unwrap();
+    } else if let Some(name) = sym_map.name_for(va) {
+        let dead = if ctx.dead_entries.contains(&va) {
+            "  ; dead"
+        } else {
+            ""
+        };
+        writeln!(out, "{name}:{dead}").unwrap();
+    }
+    if let Some(cmt) = ctx.annotations.comment(va) {
+        writeln!(out, "\t; {cmt}").unwrap();
+    }
 }
 
 /// Scan code instructions and return two sets of firmware VAs:
