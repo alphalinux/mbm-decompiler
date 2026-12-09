@@ -8,7 +8,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::annotations::Annotations;
-use crate::discover::{build_insn_map, is_emu387_entry, jump_table_base, padding_nop_len};
+use crate::discover::{
+    CodeMap, is_emu387_entry, jump_table_base, jump_table_entries, padding_nop_len,
+};
 use crate::firmware::{
     Firmware, bits_for, cstring_len, is_db_text_byte, is_str_byte, read_dwords, read_u32_le,
     text_run_len,
@@ -28,6 +30,10 @@ pub struct OutputContext<'a> {
     pub symtab: &'a SymbolTable,
     pub code_offsets: &'a BTreeSet<usize>,
     pub bit16_code_offsets: &'a BTreeSet<usize>,
+    /// End of `.text`, where indirect jump and call tables end.
+    pub text_end_va: u32,
+    /// The instructions at `code_offsets`.
+    pub code: &'a CodeMap,
     pub annotations: &'a Annotations,
     pub auto_labels: &'a HashSet<u32>,
     /// VAs discovered by discover_uncovered_code that have no inbound reference
@@ -322,7 +328,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out).unwrap();
 
     // Build the instruction-length map for code offsets.
-    let insn_map = build_insn_map(ctx.fw, ctx.code_offsets, ctx.bit16_code_offsets);
+    let insn_map = &ctx.code.insn_map;
     let (fpu_f64_addrs, fpu_f32_addrs) = collect_fpu_float_targets(ctx);
 
     let content = &ctx.fw.content;
@@ -1185,7 +1191,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     && ctx.fw.contains_va(read_u32_le(content, off)))
                 && !dword_fits_dd(off, ctx, &sym_map)
             {
-                let z = byte_run_len(ctx, &sym_map, &insn_map, off, |_| false);
+                let z = byte_run_len(ctx, &sym_map, insn_map, off, |_| false);
                 if z == 1 {
                     writeln!(out, "\tnop").unwrap();
                 } else {
@@ -1338,7 +1344,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
         // Zero-padding run: compress N consecutive 0x00 bytes to `times N db 0x00`.
         if content[off] == 0x00 {
-            let z = byte_run_len(ctx, &sym_map, &insn_map, off, |next| {
+            let z = byte_run_len(ctx, &sym_map, insn_map, off, |next| {
                 // Stop before FPU float constant targets and 4-byte-aligned
                 // firmware VA pointers; their low bytes may be 0x00 but they
                 // are not part of a zero-padding run.
@@ -1480,13 +1486,12 @@ pub fn referenced_auto_labels(asm: &str) -> HashSet<u32> {
 /// misaligned tables) are code targets that `must_keep` retains.
 pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     let content = &ctx.fw.content;
-    let is_code = build_is_code_bitmap(ctx);
     let auto = ctx.auto_labels;
     let mut refs: HashSet<u32> = HashSet::new();
 
     // Branch targets reach auto_labels without the interior checks; don't
     // count interior false positives as references.
-    let is_suppressed = |va| is_interior_target(ctx, &is_code, va);
+    let is_suppressed = |va| is_interior_target(ctx, va);
 
     // Code instructions: branch targets, VA immediates, absolute mem-refs.
     for (_, insn) in ctx.code_insns() {
@@ -1683,16 +1688,6 @@ pub fn shadowed_code_starts(ctx: &OutputContext) -> HashSet<usize> {
     shadow
 }
 
-/// Build a byte-indexed bitmap: `true` for every byte belonging to any
-/// instruction (start or interior) in `ctx.code_offsets`.
-fn build_is_code_bitmap(ctx: &OutputContext) -> Vec<bool> {
-    let mut is_code = vec![false; ctx.fw.content.len()];
-    for (off, insn) in ctx.code_insns() {
-        is_code[off..off + insn.len()].fill(true);
-    }
-    is_code
-}
-
 /// True if the firmware content offset `t_off` falls inside a C-string.
 ///
 /// Requires two consecutive "string-like" context bytes before the target:
@@ -1701,7 +1696,8 @@ fn build_is_code_bitmap(ctx: &OutputContext) -> Vec<bool> {
 ///
 /// Two-byte requirement blocks instruction encodings where only one byte
 /// happens to be printable (e.g. NOP2 `8d 36`: t_off-2=0x8d is not printable).
-fn target_is_string_interior(content: &[u8], is_code: &[bool], t_off: usize) -> bool {
+fn target_is_string_interior(ctx: &OutputContext, t_off: usize) -> bool {
+    let (content, is_code) = (&ctx.fw.content, &ctx.code.is_code);
     t_off >= 2
         && !is_code[t_off - 1]
         && is_str_byte(content[t_off - 1])
@@ -1714,13 +1710,8 @@ fn target_is_string_interior(content: &[u8], is_code: &[bool], t_off: usize) -> 
 /// code boundary). If any such decode produces a valid instruction whose byte
 /// span covers `t_off`, the target is in the interior of that instruction and
 /// should be suppressed.
-fn target_is_insn_interior(
-    content: &[u8],
-    fw: &Firmware,
-    code_offsets: &std::collections::BTreeSet<usize>,
-    is_code: &[bool],
-    t_off: usize,
-) -> bool {
+fn target_is_insn_interior(ctx: &OutputContext, t_off: usize) -> bool {
+    let (content, is_code, code_offsets) = (&ctx.fw.content, &ctx.code.is_code, ctx.code_offsets);
     if code_offsets.contains(&t_off) {
         return false;
     }
@@ -1747,7 +1738,8 @@ fn target_is_insn_interior(
             // (the loop will break when it reaches the instruction's start byte).
             continue;
         }
-        if fw
+        if ctx
+            .fw
             .decode(start, 32)
             .is_some_and(|insn| insn.len() > lookback)
         {
@@ -1769,8 +1761,6 @@ fn target_is_insn_interior(
 /// - firmware VA immediates in non-branch instructions (push, mov, cmp, etc.)
 /// - firmware VA memory references [abs32]
 fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u32> {
-    let content = &ctx.fw.content;
-    let is_code = build_is_code_bitmap(ctx);
     let shadowed = shadowed_code_starts(ctx);
     let is_fw_va = |v| ctx.fw.contains_va(v);
     let mut targets = HashSet::new();
@@ -1797,25 +1787,17 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
                 targets.insert(target);
             }
             // For `jmp/call dword [reg*4 + base]` dispatch tables, also label
-            // each entry in the table. The table may be misaligned (base not a
-            // multiple of 4), so collect_data_pointer_targets (4-byte-aligned
-            // scan) misses the entries entirely. Mirror the same scan BFS
-            // performs in discover_code so labels are generated for all targets.
+            // each entry in the table, the same entries discover_code follows.
+            // The table may be misaligned (base not a multiple of 4), so
+            // collect_data_pointer_targets (4-byte-aligned scan) misses them.
             // Applies to both `jmp` switch tables and `call [cs:reg*4+base]`
             // function dispatch tables (segment override is transparent in flat
             // 32-bit memory model).
             if is_jmp_or_call
                 && let Some(base_va) = jump_table_base(&insn)
-                && let Some(tbl_off) = ctx.fw.va_to_offset(base_va)
             {
-                let entries = content[tbl_off..]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|w| u32::from_le_bytes(*w))
-                    .take_while(|&e| is_fw_va(e));
-                for entry in entries {
-                    if !is_interior_target(ctx, &is_code, entry) && !sym_map.is_known_va(entry) {
+                for entry in jump_table_entries(ctx.fw, base_va, ctx.text_end_va) {
+                    if !is_interior_target(ctx, entry) && !sym_map.is_known_va(entry) {
                         targets.insert(entry);
                     }
                 }
@@ -1833,7 +1815,7 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
             .flatten();
         let mem = find_absolute_mem_ref(&insn, is_fw_va);
         for target in [imm, mem].into_iter().flatten() {
-            if !sym_map.is_known_va(target) && !is_interior_target(ctx, &is_code, target) {
+            if !sym_map.is_known_va(target) && !is_interior_target(ctx, target) {
                 targets.insert(target);
             }
         }
@@ -1844,11 +1826,9 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
 
 /// True if `va` lands inside a C string or inside a recognized instruction,
 /// so a reference to it is a coincidental value rather than a real target.
-fn is_interior_target(ctx: &OutputContext, is_code: &[bool], va: u32) -> bool {
-    let content = &ctx.fw.content;
+fn is_interior_target(ctx: &OutputContext, va: u32) -> bool {
     ctx.fw.va_to_offset(va).is_some_and(|t_off| {
-        target_is_string_interior(content, is_code, t_off)
-            || target_is_insn_interior(content, ctx.fw, ctx.code_offsets, is_code, t_off)
+        target_is_string_interior(ctx, t_off) || target_is_insn_interior(ctx, t_off)
     })
 }
 
@@ -1863,12 +1843,9 @@ fn collect_data_pointer_targets(
     let content = &ctx.fw.content;
     let len = content.len();
 
-    // Build a byte-indexed coverage bitmap: true for every byte that belongs to
-    // any instruction (start or interior). The loop below advances in 4-byte
-    // steps, so without this a 4-byte window starting at an interior byte of a
-    // multi-byte instruction would be read as a data pointer, producing spurious
-    // auto-labels for coincidental VA-shaped values inside instruction encodings.
-    let is_code = build_is_code_bitmap(ctx);
+    // Skip any window touching an instruction byte: a window that starts
+    // inside a multi-byte instruction would read its encoding as a pointer.
+    let is_code = &ctx.code.is_code;
 
     let mut off = 0;
     while off + 4 <= len {
@@ -1877,11 +1854,12 @@ fn collect_data_pointer_targets(
             if ctx.fw.contains_va(word) {
                 // Also suppress if the source bytes are inside a string literal
                 // (e.g. "%8s  \0" contains bytes 73 20 20 00 = VA 0x00202073).
-                let src_in_string = target_is_string_interior(content, &is_code, off);
+                let src_in_string = target_is_string_interior(ctx, off);
                 let suppress = src_in_string
-                    || ctx.fw.va_to_offset(word).is_some_and(|t_off| {
-                        target_is_insn_interior(content, ctx.fw, ctx.code_offsets, &is_code, t_off)
-                    });
+                    || ctx
+                        .fw
+                        .va_to_offset(word)
+                        .is_some_and(|t_off| target_is_insn_interior(ctx, t_off));
                 if !suppress && !sym_map.is_known_va(word) {
                     targets.insert(word);
                 }
@@ -1952,8 +1930,8 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) 
     // (e.g. symbol-table entries typed as TEXT) and produces overlapping fake
     // instruction boundaries; removing the branch target would leave `je short
     // 0x0011ebc1` (bare hex) in the output, which NASM/ld cannot relocate.
-    let insn_map = build_insn_map(ctx.fw, ctx.code_offsets, ctx.bit16_code_offsets);
-    for (&off, &len) in &insn_map {
+    let insn_map = &ctx.code.insn_map;
+    for (&off, &len) in insn_map {
         for delta in 1..len {
             let va = ctx.fw.offset_to_va(off + delta);
             if !branch_targets.contains(&va) {
@@ -1979,15 +1957,13 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) 
 /// `compute_auto_labels` keeps without running `target_is_insn_interior` on
 /// them.
 pub fn insn_interior_labels(ctx: &OutputContext) -> HashSet<u32> {
-    let is_code = build_is_code_bitmap(ctx);
-    let content = &ctx.fw.content;
     ctx.auto_labels
         .iter()
         .copied()
         .filter(|&va| {
-            ctx.fw.va_to_offset(va).is_some_and(|t_off| {
-                target_is_insn_interior(content, ctx.fw, ctx.code_offsets, &is_code, t_off)
-            })
+            ctx.fw
+                .va_to_offset(va)
+                .is_some_and(|t_off| target_is_insn_interior(ctx, t_off))
         })
         .collect()
 }

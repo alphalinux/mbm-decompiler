@@ -18,6 +18,7 @@ mod output;
 mod vxworks;
 mod x86;
 
+use discover::CodeMap;
 use firmware::Firmware;
 use output::{
     OutputContext, build_asm_string, collect_referenced_auto_labels, compute_auto_labels,
@@ -143,11 +144,14 @@ fn main() -> Result<()> {
     // gap-fill boundaries and are recomputed after the fill.
     let empty_labels: HashSet<u32> = HashSet::new();
     let empty_dead: HashSet<u32> = HashSet::new();
+    let bootstrap_code = CodeMap::new(&fw, &code_offsets, &bit16_code_offsets);
     let bootstrap_ctx = OutputContext {
         fw: &fw,
         symtab: &symtab,
         code_offsets: &code_offsets,
         bit16_code_offsets: &bit16_code_offsets,
+        text_end_va,
+        code: &bootstrap_code,
         annotations: &annotations,
         auto_labels: &empty_labels,
         dead_entries: &empty_dead,
@@ -169,8 +173,8 @@ fn main() -> Result<()> {
 
     println!("Code offsets discovered: {}", code_offsets.len());
 
-    let insn_map = discover::build_insn_map(&fw, &code_offsets, &bit16_code_offsets);
-    let data_bytes = fw.content.len() - insn_map.values().sum::<usize>();
+    let code = CodeMap::new(&fw, &code_offsets, &bit16_code_offsets);
+    let data_bytes = fw.content.len() - code.insn_map.values().sum::<usize>();
     println!(
         "Data / uncovered bytes: {}  ({:.1}%)",
         data_bytes,
@@ -184,6 +188,8 @@ fn main() -> Result<()> {
         symtab: &symtab,
         code_offsets: &code_offsets,
         bit16_code_offsets: &bit16_code_offsets,
+        text_end_va,
+        code: &code,
         annotations: &annotations,
         auto_labels: &empty_labels,
         dead_entries: &empty_dead,
@@ -252,7 +258,7 @@ fn main() -> Result<()> {
     // Step 2: drop interior labels with no symbolic reference; a must_keep
     // one is reachable only from dead or raw-byte code.
     let mut changed = false;
-    for (&off, &len) in &insn_map {
+    for (&off, &len) in &code.insn_map {
         for delta in 1..len {
             let va = fw.offset_to_va(off + delta);
             if !sym_refs.contains(&va) && auto_labels.remove(&va) {

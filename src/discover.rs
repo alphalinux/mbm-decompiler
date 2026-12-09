@@ -92,16 +92,8 @@ pub fn discover_code(
                 if bits == 32
                     && is_jmp_or_call
                     && let Some(table_va) = jump_table_base(&insn)
-                    && let Some(tbl_off) = fw.va_to_offset(table_va)
                 {
-                    let targets = fw.content[tbl_off..]
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .take(MAX_TABLE_ENTRIES)
-                        .map(|w| u32::from_le_bytes(*w))
-                        .take_while(|&t| fw.contains_va(t) && t < text_end_va);
-                    for target in targets {
+                    for target in jump_table_entries(fw, table_va, text_end_va) {
                         if !visited.contains(&target) {
                             queue.push_back(target);
                         }
@@ -230,7 +222,7 @@ pub fn fill_padding_gaps(
 
     // Forward pass: scan every code instruction; after block terminators, look
     // for a NOP-only gap up to the next boundary.
-    // Decode once here rather than calling build_insn_map (avoids a BTreeMap
+    // Decode once here rather than building a CodeMap (avoids a BTreeMap
     // allocation and a second full decode pass over ~417K instructions).
     // The padding patterns are 32-bit encodings, and the gap would join
     // code_offsets as 32-bit code, so skip the terminators of 16-bit blocks.
@@ -662,16 +654,47 @@ pub fn jump_table_base(insn: &Instruction) -> Option<u32> {
         .then_some(disp)
 }
 
-/// For every content offset in `code_offsets`, disassemble and record the
-/// instruction length. Returns a BTreeMap from offset to instruction length.
-/// Used later to determine if a non-code offset is data.
-pub fn build_insn_map(
+/// The entries of the indirect jump or call table at `table_va`: the
+/// leading dwords that are firmware VAs before `text_end_va`, at most
+/// `MAX_TABLE_ENTRIES` of them.
+pub fn jump_table_entries(
     fw: &Firmware,
-    code_offsets: &BTreeSet<usize>,
-    bit16_offsets: &BTreeSet<usize>,
-) -> BTreeMap<usize, usize> {
-    code_offsets
+    table_va: u32,
+    text_end_va: u32,
+) -> impl Iterator<Item = u32> + '_ {
+    let words = fw
+        .va_to_offset(table_va)
+        .map_or(&[][..], |off| fw.content[off..].as_chunks::<4>().0);
+    words
         .iter()
-        .filter_map(|&off| Some((off, fw.decode_at(off, bit16_offsets)?.len())))
-        .collect()
+        .take(MAX_TABLE_ENTRIES)
+        .map(|w| u32::from_le_bytes(*w))
+        .take_while(move |&t| fw.contains_va(t) && t < text_end_va)
+}
+
+/// The instructions at a set of code offsets: each one's length, and the
+/// bytes they cover.
+pub struct CodeMap {
+    /// Content offset of each instruction → its length.
+    pub insn_map: BTreeMap<usize, usize>,
+    /// True for every byte of every instruction, start or interior.
+    pub is_code: Vec<bool>,
+}
+
+impl CodeMap {
+    pub fn new(
+        fw: &Firmware,
+        code_offsets: &BTreeSet<usize>,
+        bit16_offsets: &BTreeSet<usize>,
+    ) -> Self {
+        let insn_map: BTreeMap<usize, usize> = code_offsets
+            .iter()
+            .filter_map(|&off| Some((off, fw.decode_at(off, bit16_offsets)?.len())))
+            .collect();
+        let mut is_code = vec![false; fw.content.len()];
+        for (&off, &len) in &insn_map {
+            is_code[off..off + len].fill(true);
+        }
+        Self { insn_map, is_code }
+    }
 }
