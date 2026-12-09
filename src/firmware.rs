@@ -68,6 +68,14 @@ impl Firmware {
         self.va_to_offset(va).is_some()
     }
 
+    /// True if the dword at content offset `off` is 4-byte aligned, in
+    /// bounds and a firmware VA.
+    pub fn is_aligned_va_dword(&self, off: usize) -> bool {
+        off.is_multiple_of(4)
+            && off + 4 <= self.content.len()
+            && self.contains_va(read_u32_le(&self.content, off))
+    }
+
     /// Decode the `bits`-bit instruction at content offset `off`. None if
     /// `off` is past the end or the bytes are not a valid instruction.
     pub fn decode(&self, off: usize, bits: u32) -> Option<Instruction> {

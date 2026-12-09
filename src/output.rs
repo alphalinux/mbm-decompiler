@@ -3,17 +3,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
+use std::ops::Bound;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
 use crate::annotations::Annotations;
-use crate::discover::{CodeMap, is_emu387_entry, padding_nop_len};
+use crate::discover::{CodeMap, is_emu387_entry, nop_jmp_len, padding_nop_len};
 use crate::firmware::{
     Firmware, cstring_len, is_db_text_byte, read_dwords, read_u32_le, text_run_len,
 };
 use crate::format::{SymbolMap, escape_for_nasm, format_instruction, label_for_va, sanitize_sym};
-use crate::vxworks::{SYM_TYPE_BSS, SymbolTable};
+use crate::vxworks::{SYM_TYPE_BSS, SYM_TYPE_DATA, SYM_TYPE_TEXT, SymbolTable};
 use crate::x86::{
     find_absolute_mem_ref, find_va_immediate, get_branch_target, insn_bits, is_branch, is_call,
     nasm_re_encodes_identically,
@@ -187,30 +188,20 @@ fn emit_raw_with_syms(
     // The comment goes on the first line.
     let mut comment = (!comment.is_empty()).then(|| format!("  ; {comment}"));
     let mut line = |text: String| {
-        writeln!(out, "{text}{}", comment.take().unwrap_or_default()).unwrap();
+        writeln!(out, "\t{text}{}", comment.take().unwrap_or_default()).unwrap();
     };
     match field {
         Some((va, pos)) => {
             if pos > 0 {
                 line(db_line(&slice[..pos]));
             }
-            line(format!("\tdd\t{}", sym.name_or_hex(va)));
+            line(format!("dd\t{}", sym.name_or_hex(va)));
             if pos + 4 < slice.len() {
                 line(db_line(&slice[pos + 4..]));
             }
         }
         None => line(db_line(slice)),
     }
-}
-
-/// Total length of a jmp-over-NOP (`eb N` then N 0x90 bytes, N > 0) at the
-/// start of `bytes`.
-fn nop_jmp_len(bytes: &[u8]) -> Option<usize> {
-    let [0xeb, n, rest @ ..] = bytes else {
-        return None;
-    };
-    let n = *n as usize;
-    (n > 0 && rest.get(..n)?.iter().all(|&b| b == 0x90)).then_some(2 + n)
 }
 
 /// Length of the run of `content[off]` bytes starting at `off`, stopping
@@ -236,10 +227,11 @@ fn byte_run_len(
         .count()
 }
 
-/// A `db` directive listing `bytes` in hex, without the newline.
+/// A `db` directive listing `bytes` in hex, without the leading tab or
+/// the newline.
 fn db_line(bytes: &[u8]) -> String {
     let hex: Vec<String> = bytes.iter().map(|b| format!("{b:#04x}")).collect();
-    format!("\tdb\t{}", hex.join(", "))
+    format!("db\t{}", hex.join(", "))
 }
 
 /// The name in a fixed-size, NUL-padded name field: the bytes before the
@@ -250,9 +242,14 @@ fn padded_name(field: &[u8], name_byte: impl Fn(u8) -> bool) -> Option<&[u8]> {
     (name.iter().all(|&b| name_byte(b)) && pad.iter().all(|&b| b == 0)).then_some(name)
 }
 
+/// True for printable ASCII, space included.
+fn is_printable(b: u8) -> bool {
+    matches!(b, 0x20..=0x7e)
+}
+
 /// Emit `name equ va` for each symbol under a `; heading` comment, names
 /// padded to one column. Emits nothing when `syms` is empty.
-fn emit_equ_block(out: &mut String, heading: &str, syms: Vec<(u32, &str)>) {
+fn emit_equ_block(out: &mut String, heading: &str, syms: &[(u32, &str)]) {
     if syms.is_empty() {
         return;
     }
@@ -263,6 +260,866 @@ fn emit_equ_block(out: &mut String, heading: &str, syms: Vec<(u32, &str)>) {
         writeln!(out, "{name:<col$}equ {va:#010x}").unwrap();
     }
     writeln!(out).unwrap();
+}
+
+/// A fixed-width data row: the macro line and the bytes it covers.
+struct DataRow {
+    /// The macro line, without its leading tab.
+    text: String,
+    len: usize,
+    kind: Row,
+}
+
+impl DataRow {
+    fn new(len: usize, text: String) -> Self {
+        Self {
+            text,
+            len,
+            kind: Row::Other,
+        }
+    }
+
+    fn kind(self, kind: Row) -> Self {
+        Self { kind, ..self }
+    }
+}
+
+/// The data offset build_asm_string is at, with what the row recognizers
+/// need to know about it.
+struct RowSite<'s> {
+    ctx: &'s OutputContext<'s>,
+    sym_map: &'s SymbolMap<'s>,
+    tables: &'s DataTables<'s>,
+    off: usize,
+    va: u32,
+    /// The symbol the offset lies in.
+    sym: EnclosingSym<'s>,
+    prev_row: Row,
+}
+
+/// The VxWorks symbol a data offset lies in.
+#[derive(Clone, Copy, Default)]
+struct EnclosingSym<'a> {
+    /// Raw VxWorks name.
+    name: &'a str,
+    va: u32,
+    /// A vc_table_* symbol with a 0xffffffff×4 row. Keeps uniform padding
+    /// blocks from being read as VC_ENTRY rows.
+    vc_sentinel: bool,
+}
+
+impl<'a> EnclosingSym<'a> {
+    fn new(ctx: &OutputContext, va: u32, name: &'a str) -> Self {
+        let vc_sentinel = name.starts_with("vc_table") && has_vc_sentinel(ctx, va);
+        Self {
+            name,
+            va,
+            vc_sentinel,
+        }
+    }
+}
+
+/// The lookups build_asm_string makes once for the row recognizers.
+struct DataTables<'a> {
+    /// Each symbol's VA by its raw name.
+    name_to_va: HashMap<&'a str, u32>,
+    /// The targets of `fld qword` and `fld dword`.
+    fpu_f64: HashSet<u32>,
+    fpu_f32: HashSet<u32>,
+}
+
+impl RowSite<'_> {
+    /// `n` bytes fit at `off` with no label inside them.
+    fn fits_any(&self, n: usize) -> bool {
+        self.off + n <= self.ctx.fw.content.len()
+            && self
+                .sym_map
+                .first_label_inside(self.ctx.fw.offset_to_va(self.off), n)
+                .is_none()
+    }
+
+    /// A dword-aligned row of `n` bytes fits at `off` with no label inside.
+    fn fits(&self, n: usize) -> bool {
+        self.off.is_multiple_of(4) && self.fits_any(n)
+    }
+
+    /// `fits`, but allowing auto labels inside, which emit_row defines
+    /// with equs.
+    fn fits_named(&self, n: usize) -> bool {
+        self.off.is_multiple_of(4)
+            && self.off + n <= self.ctx.fw.content.len()
+            && !self
+                .sym_map
+                .has_named_label_inside(self.ctx.fw.offset_to_va(self.off), n)
+    }
+
+    fn dwords<const N: usize>(&self) -> [u32; N] {
+        read_dwords(&self.ctx.fw.content, self.off)
+    }
+
+    fn is_va(&self, v: u32) -> bool {
+        self.ctx.fw.contains_va(v)
+    }
+
+    fn name(&self, v: u32) -> String {
+        self.sym_map.name_or_hex(v)
+    }
+
+    /// The SMV or VXSYM record that the symbol table parser found at `off`.
+    fn symtab_row(&self) -> Option<DataRow> {
+        let symtab = self.ctx.symtab;
+        if let Some(e) = symtab.smv_entries.get(&self.off)
+            && self.fits_any(24)
+        {
+            let (name_ptr, getter) = (self.name(e.name_ptr), self.name(e.getter));
+            let (validator, setter) = (self.name(e.validator), self.name(e.setter));
+            let init = self.sym_map.name_or_zero(e.initializer);
+            let type_flags = e.type_flags;
+            return Some(DataRow::new(
+                24,
+                format!(
+                    "SMV\t{name_ptr}, {getter}, {type_flags:#010x}, {validator}, {setter}, {init}"
+                ),
+            ));
+        }
+        if let Some(e) = symtab.entries.get(&self.off)
+            && self.fits_any(16)
+        {
+            // The type byte sits in bits 23:16 of the entry's last word.
+            const TEXT: u32 = (SYM_TYPE_TEXT as u32) << 16;
+            const DATA: u32 = (SYM_TYPE_DATA as u32) << 16;
+            const BSS: u32 = (SYM_TYPE_BSS as u32) << 16;
+            let type_arg = match e.type_word {
+                TEXT => "VXSYM_TEXT".to_string(),
+                DATA => "VXSYM_DATA".to_string(),
+                BSS => "VXSYM_BSS".to_string(),
+                other => format!("{other:#010x}"),
+            };
+            let (name_ptr, value) = (self.name(e.name_ptr), self.name(e.value));
+            return Some(DataRow::new(
+                16,
+                format!("VXSYM\t{name_ptr}, {value}, {type_arg}"),
+            ));
+        }
+        None
+    }
+
+    /// The data row at `off`: the first recognizer that matches, in order,
+    /// or else a `dd` or `db`.
+    fn row(&self) -> DataRow {
+        self.symtab_row()
+            .or_else(|| self.name_string())
+            .or_else(|| self.size_expr())
+            .or_else(|| self.c_string())
+            .or_else(|| self.table_row())
+            .or_else(|| self.misaligned_pointer())
+            .or_else(|| self.padding())
+            .or_else(|| self.sentinel())
+            .or_else(|| self.fpu_constant())
+            .or_else(|| self.ext80())
+            .or_else(|| self.zero_run())
+            .unwrap_or_else(|| self.dd_or_db())
+    }
+
+    /// A `_identifier\0` symbol name, or a plain `identifier\0` referenced
+    /// by an SMV entry. Not when a label falls inside the string: those
+    /// bytes need their own lines.
+    fn name_string(&self) -> Option<DataRow> {
+        let symtab = self.ctx.symtab;
+        let name = (symtab.name_strings.get(&self.va).map(|n| format!("_{n}")))
+            .or_else(|| symtab.plain_name_strings.get(&self.va).cloned())?;
+        let n = name.len() + 1; // name + NUL
+        self.fits_any(n)
+            .then(|| DataRow::new(n, format!("db\t\"{name}\", 0")))
+    }
+
+    /// Table-size expression: when this is the first dword of a symbol
+    /// whose name is <base>Size / <base>Cnt / <base>Count / <base>Len /
+    /// <base>Length / <base>Num, <base> precedes it, and the value divides
+    /// (this_va - base_va) into a byte count or a power-of-two row size of
+    /// at least 4, a NASM expression instead of a raw literal so the size
+    /// stays live.
+    fn size_expr(&self) -> Option<DataRow> {
+        if self.va != self.sym.va || !self.fits(4) {
+            return None;
+        }
+        let [word]: [u32; 1] = self.dwords();
+        let expr = ["Size", "Cnt", "Count", "Len", "Length", "Num"]
+            .iter()
+            .find_map(|&suffix| {
+                let base = self.sym.name.strip_suffix(suffix)?;
+                let &base_va = self.tables.name_to_va.get(base)?;
+                let diff = self.va.checked_sub(base_va).filter(|&d| d != 0)?;
+                let div = diff.checked_div(word)?;
+                if diff % word == 0 && (div == 1 || div >= 4 && div.is_power_of_two()) {
+                    // Name the labels as emitted, not the raw VxWorks
+                    // names, which an annotation or sanitize_sym may
+                    // have changed.
+                    let label = |va, raw| sanitize_sym(self.ctx.annotations.function_name(va, raw));
+                    let this = label(self.sym.va, self.sym.name);
+                    let base = label(base_va, base);
+                    Some(if div == 1 {
+                        format!("({this} - {base})")
+                    } else {
+                        format!("({this} - {base}) / {div}")
+                    })
+                } else {
+                    None
+                }
+            })?;
+        Some(DataRow::new(4, format!("dd\t{expr}")))
+    }
+
+    /// C string at `off`: a printable run and its NUL, at least 1 byte long
+    /// at a labeled VA, 2 right after a NUL, otherwise 4. Also a bare
+    /// printable run of 12 or more bytes.
+    fn c_string(&self) -> Option<DataRow> {
+        let (ctx, sym_map, off, va) = (self.ctx, self.sym_map, self.off, self.va);
+        let content = &ctx.fw.content;
+        // Suppress C-string detection when the 4 bytes at this aligned offset
+        // form a valid firmware VA; those are function/data pointers, not strings.
+        // Only applies when the VA is actually labeled; unlabeled VA-shaped values
+        // (e.g. instruction-interior targets suppressed by collect_data_pointer_targets)
+        // are not real pointers and should not block cstring emission.
+        let looks_like_ptr = self.fits(4) && {
+            let [w]: [u32; 1] = self.dwords();
+            ctx.fw.contains_va(w)
+                && (sym_map.auto_labels.contains(&w) || ctx.symtab.symbols.contains_key(&w))
+        };
+        // Struct-table symbols use fixed-width macro rows; bytes that look
+        // like short strings are field values, not embedded string literals.
+        let in_struct_table = off.is_multiple_of(4)
+            && matches!(
+                self.sym.name,
+                "dumppkt_group_dispatch_tbl" | "dbElementLkup" | "PcoCmdTbl" | "ocp_initialized"
+            );
+        if looks_like_ptr || in_struct_table {
+            return None;
+        }
+        // A VA with a VxWorks symbol, auto label, or annotation label is
+        // high-confidence: a short printable+NUL run there is a string
+        // (e.g. facility tags FAC_SMG="SMG", FAC_PMUS="SRV", or a bare "\n"
+        // printf fragment), so allow a single char.
+        let va_is_labeled = sym_map.auto_labels.contains(&va)
+            || ctx.annotations.labels.contains_key(&va)
+            || ctx.symtab.symbols.contains_key(&va);
+        // In a null-terminated string pool the byte immediately before the
+        // current offset is 0x00 (end of a prior string), so short entries
+        // like "%d" are unambiguously strings, not data coincidences.
+        let prev_is_nul = off > 0 && content[off - 1] == 0x00;
+        let min_str_len = if va_is_labeled {
+            1
+        } else if prev_is_nul {
+            2
+        } else {
+            4
+        };
+        let db = |n: usize| format!("db\t{}", escape_for_nasm(&content[off..off + n]));
+        if let Some(str_total_len) = cstring_len(content, off, min_str_len, is_db_text_byte) {
+            // Split the string at the first label inside it, without a NUL
+            // terminator before the label.
+            return Some(match sym_map.first_label_inside(va, str_total_len) {
+                Some(k) => DataRow::new(k, db(k)),
+                None => DataRow::new(str_total_len, format!("{}, 0", db(str_total_len - 1))),
+            });
+        }
+        // Non-NUL-terminated string: emit as a bare db string when the
+        // printable run is long enough to be unambiguously a string.
+        // Minimum 12 chars to keep false-positive risk low.
+        let str_len = text_run_len(content, off, is_db_text_byte);
+        (str_len >= 12).then(|| {
+            let emit_len = sym_map.first_label_inside(va, str_len).unwrap_or(str_len);
+            DataRow::new(emit_len, db(emit_len))
+        })
+    }
+
+    /// The first fixed-width table row recognized at `off`, tried in order.
+    fn table_row(&self) -> Option<DataRow> {
+        self.vc_entry()
+            .or_else(|| self.emu387_entry())
+            .or_else(|| self.ctype_entry())
+            .or_else(|| self.ppp_entry())
+            .or_else(|| self.cmd_entry())
+            .or_else(|| self.cmd_group())
+            .or_else(|| self.sdr_entry())
+            .or_else(|| self.lm80_entry())
+            .or_else(|| self.named_table_row())
+    }
+
+    /// VC_ENTRY: 4-dword row of a vc_table_N structure. Each dword is a
+    /// small value (< 0x1000) or the row terminator (0xffffffff). Only
+    /// inside vc_table_* symbols with a sentinel row, to avoid false
+    /// positives.
+    fn vc_entry(&self) -> Option<DataRow> {
+        let insns = &self.ctx.code.insns;
+        if !self.sym.vc_sentinel
+            || !self.fits(16)
+            || [4, 8, 12]
+                .iter()
+                .any(|k| insns.contains_key(&(self.off + k)))
+        {
+            return None;
+        }
+        let d: [u32; 4] = self.dwords();
+        d.iter().all(|&w| w == 0xffff_ffff || w < 0x1000).then(|| {
+            let args = d.map(|w| (w as i32).to_string()).join(", ");
+            DataRow::new(16, format!("VC_ENTRY\t{args}"))
+        })
+    }
+
+    /// EMU387_ENTRY: 4-dword row of the emu387 instruction emulator
+    /// dispatch table.
+    fn emu387_entry(&self) -> Option<DataRow> {
+        if !self.fits_named(16) || !is_emu387_entry(self.ctx.fw, self.off) {
+            return None;
+        }
+        let d: [u32; 4] = self.dwords();
+        let text = format!(
+            "EMU387_ENTRY\t{}, {:#010x}, {:#010x}, {:#010x}",
+            self.name(d[0]),
+            d[1],
+            d[2],
+            d[3]
+        );
+        Some(DataRow::new(16, text).kind(Row::Emu387))
+    }
+
+    /// CTYPE_ENTRY: 3-dword row of the __ctype parameter-type dispatch
+    /// table, {descriptor_ptr, type_id, proc_func}: d[0] is a firmware VA,
+    /// d[2] a named proc_* handler.
+    fn ctype_entry(&self) -> Option<DataRow> {
+        if !self.fits(12) {
+            return None;
+        }
+        let d: [u32; 3] = self.dwords();
+        let proc_name = self.sym_map.name_for(d[2]);
+        let proc_name = proc_name.filter(|n| n.starts_with("proc_"))?;
+        (self.is_va(d[0]) && self.is_va(d[2])).then(|| {
+            let text = format!(
+                "CTYPE_ENTRY\t{}, {:#010x}, {proc_name}",
+                self.name(d[0]),
+                d[1]
+            );
+            DataRow::new(12, text)
+        })
+    }
+
+    /// PPP_ENTRY: 6-dword struct protent row {protocol_id, init, input,
+    /// protrej, printpkt, name_ptr}: 0 < protocol_id < 0x10000, four named
+    /// handlers, and a name string VA.
+    fn ppp_entry(&self) -> Option<DataRow> {
+        if !self.fits_named(24) {
+            return None;
+        }
+        let d: [u32; 6] = self.dwords();
+        let symbols = &self.ctx.symtab.symbols;
+        let is_ppp_entry = d[0] > 0
+            && d[0] < 0x10000
+            && d[1..5].iter().all(|v| symbols.contains_key(v))
+            && self.is_va(d[5]);
+        is_ppp_entry.then(|| {
+            let funcs: Vec<String> = d[1..5].iter().map(|&v| self.name(v)).collect();
+            let text = format!(
+                "PPP_ENTRY\t{:#010x}, {}, {}",
+                d[0],
+                funcs.join(", "),
+                self.name(d[5])
+            );
+            DataRow::new(24, text)
+        })
+    }
+
+    /// CMD_ENTRY: 6-dword CLI command table row {name_ptr, access_flags,
+    /// cmd, usg, help, extra}, with cmd_*, usg_* and help_* names.
+    fn cmd_entry(&self) -> Option<DataRow> {
+        if !self.fits(24) {
+            return None;
+        }
+        let d: [u32; 6] = self.dwords();
+        let named =
+            |v: u32, prefix: &str| self.sym_map.name_for(v).filter(|n| n.starts_with(prefix));
+        let cmd = named(d[2], "cmd_")?;
+        let usg = named(d[3], "usg_")?;
+        let help = named(d[4], "help_")?;
+        self.is_va(d[0]).then(|| {
+            let text = format!(
+                "CMD_ENTRY\t{}, {:#010x}, {cmd}, {usg}, {help}, {:#010x}",
+                self.name(d[0]),
+                d[1],
+                d[5]
+            );
+            DataRow::new(24, text).kind(Row::Cmd)
+        })
+    }
+
+    /// CMD_GROUP: 6-dword CLI command group table row {name_ptr, flags,
+    /// usg, subtable_ptr, d4, d5}: a usg_* name and a pointer to a
+    /// CMD_ENTRY subtable.
+    fn cmd_group(&self) -> Option<DataRow> {
+        if !self.fits(24) {
+            return None;
+        }
+        let d: [u32; 6] = self.dwords();
+        let usg = self
+            .sym_map
+            .name_for(d[2])
+            .filter(|n| n.starts_with("usg_"))?;
+        (self.is_va(d[0]) && self.is_va(d[3])).then(|| {
+            let text = format!(
+                "CMD_GROUP\t{}, {:#010x}, {usg}, {}, {:#010x}, {:#010x}",
+                self.name(d[0]),
+                d[1],
+                self.name(d[3]),
+                d[4],
+                d[5]
+            );
+            DataRow::new(24, text).kind(Row::Cmd)
+        })
+    }
+
+    /// VTABLE_ENTRY: 2-dword C++ virtual function table slot {vbase_offset,
+    /// func}: d[1] is a named function and d[0] a small offset (< 0x10000),
+    /// covering both zero and non-zero vbase adjustments of
+    /// multiple-inheritance vtables.
+    fn vtable_entry(&self) -> Option<DataRow> {
+        if !self.fits(8) {
+            return None;
+        }
+        let [d0, d1]: [u32; 2] = self.dwords();
+        let func = self.sym_map.name_for(d1).filter(|_| d0 < 0x10000)?;
+        Some(DataRow::new(8, format!("VTABLE_ENTRY\t{d0:#010x}, {func}")))
+    }
+
+    /// FRU_ENTRY: 2-dword FRU descriptor table row {name_ptr, fru_code},
+    /// and FRU_SENTINEL: the {0, code} terminator after the last one, with
+    /// 0 < code < 0x10000.
+    fn fru_row(&self) -> Option<DataRow> {
+        if !self.fits(8) {
+            return None;
+        }
+        let [d0, d1]: [u32; 2] = self.dwords();
+        if self.prev_row == Row::Fru && d0 == 0 && d1 > 0 && d1 < 0x10000 {
+            return Some(DataRow::new(8, format!("FRU_SENTINEL\t{d1:#010x}")));
+        }
+        (self.is_va(d0) && d1 < 0x10000).then(|| {
+            let text = format!("FRU_ENTRY\t{}, {d1:#010x}", self.name(d0));
+            DataRow::new(8, text).kind(Row::Fru)
+        })
+    }
+
+    /// PMUS_ENTRY: 3-dword pmus command table row {command_code, handler,
+    /// reserved}: a large command code, a named handler, and 0.
+    fn pmus_entry(&self) -> Option<DataRow> {
+        if !self.fits_named(12) {
+            return None;
+        }
+        let d: [u32; 3] = self.dwords();
+        let symbols = &self.ctx.symtab.symbols;
+        (d[0] > 0x10000 && symbols.contains_key(&d[1]) && d[2] == 0).then(|| {
+            let text = format!("PMUS_ENTRY\t{:#010x}, {}", d[0], self.name(d[1]));
+            DataRow::new(12, text)
+        })
+    }
+
+    /// SDR_ENTRY / SDR_ENTRY_RAW: 32-byte Sdrr record of a known type, with
+    /// a printable name (SDR_ENTRY) or a raw dword and 12 zero bytes
+    /// (SDR_ENTRY_RAW).
+    fn sdr_entry(&self) -> Option<DataRow> {
+        if !self.fits_named(32) {
+            return None;
+        }
+        let [magic, d1, d2, d3]: [u32; 4] = self.dwords();
+        if !matches!(magic, 0x1101_5aa5 | 0x1201_5aa5 | 0xc001_5aa5) {
+            return None;
+        }
+        let name_field = &self.ctx.fw.content[self.off + 16..self.off + 32];
+        let head = format!("{magic:#010x}, {d1:#010x}, {d2:#010x}, {d3:#010x}");
+        let text = if let Some(name) = padded_name(name_field, is_printable) {
+            format!("SDR_ENTRY\t{head}, {}", escape_for_nasm(name))
+        } else if name_field[4..].iter().all(|&b| b == 0) {
+            let val = read_u32_le(name_field, 0);
+            format!("SDR_ENTRY_RAW\t{head}, {val:#010x}")
+        } else {
+            return None;
+        };
+        Some(DataRow::new(32, text))
+    }
+
+    /// LM80_ENTRY: 64-byte Sdrr full-sensor record (magic 0x01015aa5):
+    /// the magic, 11 dwords, and a 16-byte NUL-padded name.
+    fn lm80_entry(&self) -> Option<DataRow> {
+        if !self.fits_named(64) || self.dwords::<1>() != [0x0101_5aa5] {
+            return None;
+        }
+        let content = &self.ctx.fw.content;
+        let name = padded_name(&content[self.off + 48..self.off + 64], is_printable)?;
+        let dwords: [u32; 11] = read_dwords(content, self.off + 4);
+        let args = dwords.map(|d| format!("{d:#010x}")).join(", ");
+        let name = escape_for_nasm(name);
+        Some(DataRow::new(64, format!("LM80_ENTRY\t{args}, {name}")))
+    }
+
+    /// The row at `off` of the table that `sym.name` identifies, if it has
+    /// one and the bytes at `off` form a row of it.
+    fn named_table_row(&self) -> Option<DataRow> {
+        let (ctx, off) = (self.ctx, self.off);
+        match self.sym.name {
+            s if s.starts_with("_vt$") => self.vtable_entry(),
+            s if s.starts_with("FRUS_") => self.fru_row(),
+            "pmuscmdtbl" => self.pmus_entry(),
+            // FL_DIR_ENTRY: 32-byte flash partition descriptor.
+            // Layout: dd base_offset; 20B null-padded name; dd type; dd size_mask.
+            "flDirLayout" if self.fits_named(32) => {
+                let d: [u32; 8] = self.dwords();
+                let name_field = &ctx.fw.content[off + 4..off + 24];
+                let fl_name =
+                    padded_name(name_field, |b| b.is_ascii_graphic()).filter(|n| !n.is_empty())?;
+                let fl_name = escape_for_nasm(fl_name);
+                let text = format!(
+                    "FL_DIR_ENTRY\t{:#010x}, {:#010x}, {:#010x}, {fl_name}",
+                    d[0], d[6], d[7]
+                );
+                Some(DataRow::new(32, text))
+            }
+            // DIAG_ENTRY: 5-dword diagnostic table row {group, id, func, period, enabled}.
+            "diagtbl" if self.fits_named(20) => {
+                let d: [u32; 5] = self.dwords();
+                (self.is_va(d[2]) && d[0] < 0x10000 && d[1] < 0x10000 && d[4] <= 1).then(|| {
+                    let text = format!(
+                        "DIAG_ENTRY\t{:#010x}, {:#010x}, {}, {:#010x}, {:#010x}",
+                        d[0],
+                        d[1],
+                        self.name(d[2]),
+                        d[3],
+                        d[4]
+                    );
+                    DataRow::new(20, text).kind(Row::Diag)
+                })
+            }
+            // DISPATCH_ENTRY: 2-dword dispatch row {group_id, handler}.
+            "dumppkt_group_dispatch_tbl" if self.fits_named(8) => {
+                let d: [u32; 2] = self.dwords();
+                (d[0] < 0x100 && self.is_va(d[1])).then(|| {
+                    let text = format!("DISPATCH_ENTRY\t{:#010x}, {}", d[0], self.name(d[1]));
+                    DataRow::new(8, text)
+                })
+            }
+            // DBELEMENT_ENTRY: 5-dword element lookup row {id, f2, f3, f4, handler}.
+            "dbElementLkup" if self.fits_named(20) => {
+                let d: [u32; 5] = self.dwords();
+                let is_entry = d[0] <= 0x20 && d[1] <= 4 && d[2] <= 1 && d[3] <= 2;
+                (is_entry && self.is_va(d[4])).then(|| {
+                    let text = format!(
+                        "DBELEMENT_ENTRY\t{:#010x}, {:#010x}, {:#010x}, {:#010x}, {}",
+                        d[0],
+                        d[1],
+                        d[2],
+                        d[3],
+                        self.name(d[4])
+                    );
+                    DataRow::new(20, text)
+                })
+            }
+            // PCO_CMD_ENTRY / PCO_CMD_SENTINEL: 3-dword PCO command table row or terminator.
+            "PcoCmdTbl" if self.fits_named(12) => {
+                let d: [u32; 3] = self.dwords();
+                if d == [0; 3] {
+                    Some(DataRow::new(12, "PCO_CMD_SENTINEL".to_string()))
+                } else {
+                    (d[0] > 0x10000 && self.is_va(d[1]) && d[2] == 0).then(|| {
+                        let text = format!("PCO_CMD_ENTRY\t{:#010x}, {}", d[0], self.name(d[1]));
+                        DataRow::new(12, text)
+                    })
+                }
+            }
+            // OCP_ENTRY: 3-dword OCP type dispatch row {type_code, 0, handler}.
+            "ocp_initialized" if self.fits_named(12) => {
+                let d: [u32; 3] = self.dwords();
+                (d[0] >> 24 == 0x02 && d[1] == 0 && self.is_va(d[2])).then(|| {
+                    let text = format!("OCP_ENTRY\t{:#010x}, {}", d[0], self.name(d[2]));
+                    DataRow::new(12, text)
+                })
+            }
+            // STAT_ENTRY: 4-dword statistics table row {0, name_ptr, stat_code, 0}.
+            // The table has no terminator row; mark its end where a symbol follows.
+            "statTbl" if self.fits_named(16) => {
+                let d: [u32; 4] = self.dwords();
+                (d[0] == 0 && self.is_va(d[1]) && d[2] != 0 && d[3] == 0).then(|| {
+                    let mut text = format!("STAT_ENTRY\t{}, {:#010x}", self.name(d[1]), d[2]);
+                    if ctx
+                        .symtab
+                        .symbols
+                        .contains_key(&ctx.fw.offset_to_va(off + 16))
+                    {
+                        text.push_str("\n\t; end of statTbl");
+                    }
+                    DataRow::new(16, text)
+                })
+            }
+            // MBM_ENTRY: 6-dword MBM parameter row {id, enabled, type, value, d4, d5}.
+            "mbm_table" | "blank_table" if self.fits_named(24) => {
+                let d: [u32; 6] = self.dwords();
+                (d[0] < 0x10000).then(|| {
+                    DataRow::new(
+                        24,
+                        format!("MBM_ENTRY\t{}", d.map(|v| format!("{v:#010x}")).join(", ")),
+                    )
+                })
+            }
+            // diag_param_labels rows: 13 dwords {group, id, name, count,
+            // params[8], link}. DIAG_PARAM takes the first `count` params,
+            // and the rest must be zero. DIAG_PARAM_DEFAULT is the catch-all row:
+            // group, id, count and link zero, and all 8 params the same handler.
+            "diag_param_labels" if self.fits_named(52) => {
+                let d: [u32; 13] = self.dwords();
+                let count = d[3] as usize;
+                if d[0] < 0x10000
+                    && count <= 8
+                    && self.is_va(d[2])
+                    && (count..8).all(|i| d[4 + i] == 0)
+                {
+                    // group, id, name, params[0..count], link
+                    let mut args = vec![
+                        format!("{:#010x}", d[0]),
+                        format!("{:#010x}", d[1]),
+                        self.name(d[2]),
+                    ];
+                    args.extend(d[4..4 + count].iter().map(|&p| self.name(p)));
+                    args.push(self.name(d[12]));
+                    let text = format!("DIAG_PARAM\t{}", args.join(", "));
+                    Some(DataRow::new(52, text))
+                } else if d[0] == 0
+                    && d[1] == 0
+                    && count == 0
+                    && d[12] == 0
+                    && d[4] != 0
+                    && d[4..12].iter().all(|&p| p == d[4])
+                {
+                    let (name, handler) = (self.name(d[2]), self.name(d[4]));
+                    let text = format!("DIAG_PARAM_DEFAULT\t{name}, {handler}");
+                    Some(DataRow::new(52, text))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Misaligned firmware-VA pointer: 4 bytes at the current offset (not
+    /// 4-byte aligned) form a labeled VA. This occurs with switch tables
+    /// whose base address is not dword-aligned (e.g. `jmp dword [reg*4 +
+    /// base]` where base & 3 != 0). collect_data_pointer_targets only
+    /// scans dword-aligned offsets, so the entries are missed; however
+    /// collect_branch_targets walks the table from its actual base offset
+    /// and adds the targets to auto_labels. Emit as `dd L_0x...` so the
+    /// label has a reference.
+    fn misaligned_pointer(&self) -> Option<DataRow> {
+        if self.off.is_multiple_of(4) || !self.fits_any(4) {
+            return None;
+        }
+        let word = read_u32_le(&self.ctx.fw.content, self.off);
+        (self.sym_map.is_known_va(word))
+            .then(|| DataRow::new(4, format!("dd\t{}", self.sym_map.name_or_hex(word))))
+    }
+
+    /// Alignment padding in data, which gap-filling did not reach: a run of
+    /// 0x90 NOPs, a STUB_FUNC, a LEA NOP or a jmp-over-NOP.
+    fn padding(&self) -> Option<DataRow> {
+        let (ctx, sym_map, off) = (self.ctx, self.sym_map, self.off);
+        let content = &ctx.fw.content;
+        // Skip a 0x90 that is a data byte rather than a padding NOP: the
+        // low byte of a firmware VA pointer, or the start of a dword the
+        // dd emitter accepts.
+        if content[off] == 0x90
+            && !ctx.fw.is_aligned_va_dword(off)
+            && !dword_fits_dd(off, ctx, sym_map)
+        {
+            let z = byte_run_len(ctx, sym_map, off, |_| false);
+            let text = if z == 1 {
+                "nop".to_string()
+            } else {
+                format!("times {z} nop")
+            };
+            return Some(DataRow::new(z, text));
+        }
+        // The bytes of the STUB_FUNC macro: push ebp / mov ebp,esp /
+        // mov esp,ebp / pop ebp / ret.
+        const STUB_FUNC_BYTES: &[u8] = &[0x55, 0x89, 0xe5, 0x89, 0xec, 0x5d, 0xc3];
+        if content[off..].starts_with(STUB_FUNC_BYTES) && self.fits_any(STUB_FUNC_BYTES.len()) {
+            return Some(DataRow::new(STUB_FUNC_BYTES.len(), "STUB_FUNC".to_string()));
+        }
+        if let Some(n) = lea_nop_len(&content[off..])
+            && self.fits_any(n)
+        {
+            return Some(DataRow::new(n, format!("NOP{n}")));
+        }
+        // jmp-over-NOP: `eb N` followed by N 0x90 bytes.
+        let total = nop_jmp_len(&content[off..]).filter(|&n| self.fits_any(n))?;
+        Some(DataRow::new(total, format!("NOP_JMP {}", total - 2)))
+    }
+
+    /// Zero rows terminating a CMD_ENTRY/CMD_GROUP (6 dwords), EMU387_ENTRY
+    /// (4 dwords) or DIAG_ENTRY (5 dwords) table.
+    fn sentinel(&self) -> Option<DataRow> {
+        let (name, size) = match self.prev_row {
+            Row::Cmd => ("CMD_SENTINEL", 24),
+            Row::Emu387 => ("EMU387_SENTINEL", 16),
+            Row::Diag => ("DIAG_SENTINEL", 20),
+            _ => return None,
+        };
+        let content = &self.ctx.fw.content;
+        (self.fits(size) && content[self.off..self.off + size].iter().all(|&b| b == 0))
+            .then(|| DataRow::new(size, name.to_string()))
+    }
+
+    /// FPU float constants: addresses referenced by `fld qword` or `fld
+    /// dword` instructions. Tried before zero_run so that it cannot take
+    /// the low-order zero bytes of the mantissa as padding.
+    fn fpu_constant(&self) -> Option<DataRow> {
+        let content = &self.ctx.fw.content;
+        if self.tables.fpu_f64.contains(&self.va) && self.fits_any(8) {
+            let bits = u64::from_le_bytes(content[self.off..self.off + 8].try_into().unwrap());
+            return Some(DataRow::new(8, format!("dq\t{}", f64_literal(bits))));
+        }
+        (self.tables.fpu_f32.contains(&self.va) && self.fits_any(4)).then(|| {
+            let [bits]: [u32; 1] = self.dwords();
+            DataRow::new(4, format!("dd\t{}", f32_literal(bits)))
+        })
+    }
+
+    /// 80-bit extended-precision float triplet (Diab software-FP library
+    /// layout: dword0=mant_lo (bits 31:0), dword1=mant_hi (bits 63:32,
+    /// integer bit at bit31), dword2=exp_word ((sign<<31)|(biased_exp &
+    /// 0x7fff)). Tried before zero_run so entries with ml=0 are not
+    /// consumed as zero-padding runs.
+    ///
+    /// A triplet must be followed by another unless it continues a float
+    /// run; this prevents false positives on isolated triplet-shaped data.
+    fn ext80(&self) -> Option<DataRow> {
+        let (ctx, off) = (self.ctx, self.off);
+        let content = &ctx.fw.content;
+        let insns = &ctx.code.insns;
+        // Read a candidate (mant_lo, mant_hi, exp_word) triplet at `base`.
+        let read_triplet = |base: usize| -> Option<(u32, u32, u32)> {
+            if !base.is_multiple_of(4) || base + 12 > content.len() {
+                return None;
+            }
+            if insns.contains_key(&(base + 4)) || insns.contains_key(&(base + 8)) {
+                return None;
+            }
+            Some((
+                read_u32_le(content, base),
+                read_u32_le(content, base + 4),
+                read_u32_le(content, base + 8),
+            ))
+        };
+        // Normal triplet: biased-exp in range, integer bit set in mh.
+        // Bits 30:15 of exp_word must be zero; bit 31 is the sign bit;
+        // bits 14:0 are the 15-bit biased exponent (bias 16383).
+        // [0x3c01, 0x43fe] is the f64 normal exponent range (~2.2e-308 to
+        // ~1.8e308), so the value comment is never 0.
+        let is_normal = |(ml, mh, ew): (u32, u32, u32)| -> bool {
+            let biased = ew & 0x7fff;
+            ew & 0x7fff_8000 == 0
+                && (0x3c01..=0x43fe).contains(&biased)
+                && mh & 0x8000_0000 != 0
+                && !ctx.fw.contains_va(mh)
+                && !ctx.fw.contains_va(ml)
+        };
+        // Zero sentinel: the 0.0 entry between the negative and positive
+        // halves of a Diab table, encoded as (0, 0, 0x00010000). Bit 16 of
+        // exp_word fails the normal guard, so match it exactly. It starts a
+        // run only when a normal triplet follows, not another sentinel.
+        let next_normal = read_triplet(off + 12).is_some_and(is_normal);
+        let t @ (ml, mh, ew) = read_triplet(off)?;
+        ((is_normal(t) || t == (0, 0, 0x0001_0000))
+            && self.fits_any(12)
+            && (self.prev_row == Row::Float || next_normal))
+            .then(|| {
+                let fval = ext80_to_f64(ew, mh, ml);
+                let text = format!("EXT80\t0x{ml:08x}, 0x{mh:08x}, 0x{ew:08x}\t; ≈ {fval}");
+                DataRow::new(12, text).kind(Row::Float)
+            })
+    }
+
+    /// Zero-padding run: N consecutive 0x00 bytes as `dd` and `db` rows.
+    fn zero_run(&self) -> Option<DataRow> {
+        let (ctx, off) = (self.ctx, self.off);
+        let content = &ctx.fw.content;
+        if content[off] != 0x00 {
+            return None;
+        }
+        let z = byte_run_len(ctx, self.sym_map, off, |next| {
+            // Stop before FPU float constant targets and 4-byte-aligned
+            // firmware VA pointers; their low bytes may be 0x00 but they
+            // are not part of a zero-padding run.
+            let nva = ctx.fw.offset_to_va(next);
+            self.tables.fpu_f64.contains(&nva)
+                || self.tables.fpu_f32.contains(&nva)
+                || ctx.fw.is_aligned_va_dword(next)
+        });
+        if z >= 4 {
+            let text = if off.is_multiple_of(4) {
+                // The aligned portion as dd 0x00000000, the remainder as db.
+                let dwords = match z / 4 {
+                    1 => "dd\t0x00000000".to_string(),
+                    n => format!("times {n} dd\t0x00000000"),
+                };
+                match z % 4 {
+                    0 => dwords,
+                    1 => format!("{dwords}\n\tdb\t0x00"),
+                    rem => format!("{dwords}\n\ttimes {rem} db\t0x00"),
+                }
+            } else {
+                format!("times {z} db\t0x00")
+            };
+            return Some(DataRow::new(z, text));
+        }
+        // Single leading null at a 4-byte-aligned position followed by
+        // a printable run that extends past the 4-byte boundary: emit
+        // the null as a bare db so the next row sees the string.
+        // Without this, the generic dd emitter swallows \0+printable
+        // bytes as an opaque word (e.g. \0Unk → dd 0x6b6e5500) and
+        // splits the string (e.g. "Unknown" → dd + "nown...").
+        (z == 1 && off.is_multiple_of(4) && text_run_len(content, off + 1, is_db_text_byte) >= 4)
+            .then(|| DataRow::new(1, "db\t0x00".to_string()))
+    }
+
+    /// The dword at `off` as a `dd` if it qualifies, otherwise up to 8
+    /// single bytes as a `db`.
+    fn dd_or_db(&self) -> DataRow {
+        let (ctx, sym_map, off) = (self.ctx, self.sym_map, self.off);
+        if dword_fits_dd(off, ctx, sym_map) {
+            let [word]: [u32; 1] = self.dwords();
+            return DataRow::new(4, format!("dd\t{}", sym_map.name_or_hex(word)));
+        }
+        let content = &ctx.fw.content;
+        let len = content.len();
+        let stops_batch = |next_off: usize| {
+            let next_va = ctx.fw.offset_to_va(next_off);
+            // Don't eat bytes that qualify as a dd word or start a NOP pattern.
+            let nl = padding_nop_len(&content[next_off..]);
+            ctx.code.insns.contains_key(&next_off)
+                || sym_map.is_known_va(next_va)
+                || ctx.annotations.comment(next_va).is_some()
+                || ctx.symtab.entries.contains_key(&next_off)
+                || (next_off.is_multiple_of(4)
+                    && next_off + 4 <= len
+                    && sym_map
+                        .first_label_inside(ctx.fw.offset_to_va(next_off), 4)
+                        .is_none())
+                || (nl > 0
+                    && sym_map
+                        .first_label_inside(ctx.fw.offset_to_va(next_off), nl)
+                        .is_none())
+        };
+        let n = 1
+            + (off + 1..len.min(off + 8))
+                .take_while(|&next_off| !stops_batch(next_off))
+                .count();
+        DataRow::new(n, db_line(&content[off..off + n]))
+    }
 }
 
 /// A data row that the row after it depends on, in build_asm_string.
@@ -283,24 +1140,17 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
     let callers = collect_callers(ctx);
 
-    // Reverse name→VA map used by the table-size expression emitter.
-    let name_to_va: HashMap<&str, u32> = ctx
-        .symtab
-        .symbols
-        .iter()
-        .map(|(&va, sym)| (sym.name.as_str(), va))
-        .collect();
-
     out.push_str(PRELUDE);
     // BSS symbols live in RAM (outside firmware image); define as absolute equates
     // so VXSYM entries and data dd references can use their names.
-    let bss_syms = (ctx.symtab.symbols.iter())
+    let bss_syms: Vec<(u32, &str)> = (ctx.symtab.symbols.iter())
         .filter(|(_, s)| s.sym_type == SYM_TYPE_BSS)
-        .map(|(&va, s)| (va, s.name.as_str()));
+        .map(|(&va, s)| (va, s.name.as_str()))
+        .collect();
     emit_equ_block(
         &mut out,
         "BSS symbols (RAM addresses, outside firmware image)",
-        bss_syms.collect(),
+        &bss_syms,
     );
 
     // Annotation labels outside the firmware VA range (e.g. BSS/RAM variables)
@@ -313,28 +1163,26 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     emit_equ_block(
         &mut out,
         "Annotation labels outside firmware image (RAM addresses)",
-        ext_labels,
+        &ext_labels,
     );
 
     writeln!(out, "section .text align=1").unwrap();
     writeln!(out).unwrap();
 
-    // Build the instruction-length map for code offsets.
-    let insns = &ctx.code.insns;
-    let (fpu_f64_addrs, fpu_f32_addrs) = collect_fpu_float_targets(ctx);
-
+    let (fpu_f64, fpu_f32) = collect_fpu_float_targets(ctx);
+    let tables = DataTables {
+        name_to_va: (ctx.symtab.symbols.iter())
+            .map(|(&va, sym)| (sym.name.as_str(), va))
+            .collect(),
+        fpu_f64,
+        fpu_f32,
+    };
     let content = &ctx.fw.content;
     let len = content.len();
     let mut off = 0usize;
     let mut last_was_code = false;
     let mut current_bits: u32 = 32;
-    // Tracks the raw VxWorks symbol name of the most recently emitted global label.
-    // Used to gate VC_ENTRY emission to vc_table_* regions.
-    let mut current_sym_name = "";
-    let mut current_sym_start_va = 0u32;
-    // True only when the current vc_table_* symbol contains a 0xffffffff×4 sentinel row.
-    // Prevents uniform-value padding blocks from being misidentified as VC_ENTRY rows.
-    let mut current_sym_has_vc_sentinel = false;
+    let mut current_sym = EnclosingSym::default();
     // The kind of the row just before, if it was data, for the rows that the
     // next one depends on: a table's terminator, or the last triplet of a
     // float run, which is recognized without a lookahead.
@@ -344,27 +1192,8 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         let va = ctx.fw.offset_to_va(off);
 
         if let Some(sym) = ctx.symtab.symbols.get(&va) {
-            let raw_name = ctx.annotations.function_name(va, &sym.name);
-            let name = sanitize_sym(raw_name);
-            current_sym_name = sym.name.as_str();
-            current_sym_start_va = va;
-            // Scan the symbol extent for a 0xffffffff×4 sentinel to validate vc_table_* regions.
-            current_sym_has_vc_sentinel = if current_sym_name.starts_with("vc_table") {
-                let sym_start_off = off;
-                let sym_end_off = ctx
-                    .symtab
-                    .symbols
-                    .range((std::ops::Bound::Excluded(va), std::ops::Bound::Unbounded))
-                    .next()
-                    .and_then(|(&next_va, _)| ctx.fw.va_to_offset(next_va))
-                    .unwrap_or(len);
-                let sentinel = [0xffu8; 16];
-                (sym_start_off..sym_end_off.saturating_sub(15))
-                    .step_by(4)
-                    .any(|o| content[o..o + 16] == sentinel)
-            } else {
-                false
-            };
+            let name = sanitize_sym(ctx.annotations.function_name(va, &sym.name));
+            current_sym = EnclosingSym::new(ctx, va, &sym.name);
             writeln!(out).unwrap();
 
             if let Some(desc) = ctx
@@ -377,37 +1206,13 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             } else {
                 writeln!(out, "; {name} [{va:#010x}]").unwrap();
             }
-
-            // Cross-reference comment: list call sites (up to 6, then "+N more").
-            // Show the enclosing function name when available.
             if let Some(sites) = callers.get(&va) {
-                const MAX_SHOWN: usize = 6;
-                let shown: Vec<String> = sites
-                    .iter()
-                    .take(MAX_SHOWN)
-                    .map(|&cva| {
-                        // Walk backwards to find the nearest named function.
-                        match ctx.symtab.symbols.range(..=cva).next_back() {
-                            Some((&fva, s)) => {
-                                let fname =
-                                    sanitize_sym(ctx.annotations.function_name(fva, &s.name));
-                                format!("{fname}+{:#x}", cva - fva)
-                            }
-                            None => format!("{cva:#010x}"),
-                        }
-                    })
-                    .collect();
-                let tail = if sites.len() > MAX_SHOWN {
-                    format!(" (+{} more)", sites.len() - MAX_SHOWN)
-                } else {
-                    String::new()
-                };
-                writeln!(out, "; xref: {}{}", shown.join(", "), tail).unwrap();
+                emit_xref(&mut out, ctx, sites);
             }
         }
         emit_label(&mut out, ctx, &sym_map, va);
 
-        if let Some(&insn) = insns.get(&off) {
+        if let Some(&insn) = ctx.code.insns.get(&off) {
             let insn_len = insn.len();
             last_was_code = true;
             last_row = Row::Other;
@@ -423,9 +1228,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 .is_none()
             {
                 let slice = &content[off..off + insn_len];
-                // LEA ESI alignment NOPs: emit via NOPn macro. padding_nop_len also
-                // matches 0x90 and jmp-over-NOP runs, which stay as they are.
-                if slice[0] == 0x8d && padding_nop_len(slice) == insn_len {
+                if lea_nop_len(slice) == Some(insn_len) {
                     writeln!(out, "\tNOP{insn_len}").unwrap();
                     off += insn_len;
                     continue;
@@ -440,7 +1243,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         sym_map.is_known_va(va) && !ctx.dead_entries.contains(&va)
                     });
                     if !has_live_label_inside
-                        && (off + 2..off + total).all(|o| insns.contains_key(&o))
+                        && (off + 2..off + total).all(|o| ctx.code.insns.contains_key(&o))
                     {
                         writeln!(out, "\tNOP_JMP {}", total - 2).unwrap();
                         off += total;
@@ -501,7 +1304,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     }
                     emit_label(&mut out, ctx, &sym_map, inner_va);
                 }
-                writeln!(out, "{}", db_line(&content[off + k..=off + k])).unwrap();
+                writeln!(out, "\t{}", db_line(&content[off + k..=off + k])).unwrap();
             }
             off += insn_len;
             continue;
@@ -510,888 +1313,63 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             writeln!(out, "; data").unwrap();
         }
         last_was_code = false;
-        // Capture then reset the last row, so that it describes only the
-        // row immediately before this one.
-        let prev_row = std::mem::replace(&mut last_row, Row::Other);
 
-        // A dword-aligned row of `n` bytes fits at `off` with no label inside
-        // it, or, for rows that define their interior labels with equs, no
-        // named label.
-        let row_fits = |n: usize| {
-            off.is_multiple_of(4)
-                && off + n <= len
-                && sym_map
-                    .first_label_inside(ctx.fw.offset_to_va(off), n)
-                    .is_none()
-        };
-        let row_fits_named = |n: usize| {
-            off.is_multiple_of(4)
-                && off + n <= len
-                && !sym_map.has_named_label_inside(ctx.fw.offset_to_va(off), n)
-        };
-
-        // SMV entry: 24-byte software management variable record.
-        if let Some(entry) = ctx.symtab.smv_entries.get(&off)
-            && off + 24 <= len
-            && sym_map
-                .first_label_inside(ctx.fw.offset_to_va(off), 24)
-                .is_none()
-        {
-            let name_ptr_arg = sym_map.name_or_hex(entry.name_ptr);
-            let getter_arg = sym_map.name_or_hex(entry.getter);
-            let type_arg = format!("{:#010x}", entry.type_flags);
-            let validator_arg = sym_map.name_or_hex(entry.validator);
-            let setter_arg = sym_map.name_or_hex(entry.setter);
-            let init_arg = sym_map.name_or_zero(entry.initializer);
-            writeln!(out, "\tSMV\t{name_ptr_arg}, {getter_arg}, {type_arg}, {validator_arg}, {setter_arg}, {init_arg}").unwrap();
-            off += 24;
-            continue;
+        let row = RowSite {
+            ctx,
+            sym_map: &sym_map,
+            tables: &tables,
+            off,
+            va,
+            sym: current_sym,
+            prev_row: last_row,
         }
-
-        // Symtab entry: 16-byte VxWorks symbol record.
-        if let Some(entry) = ctx.symtab.entries.get(&off)
-            && off + 16 <= len
-            && sym_map
-                .first_label_inside(ctx.fw.offset_to_va(off), 16)
-                .is_none()
-        {
-            let type_arg = match entry.type_word {
-                0x0005_0000 => "VXSYM_TEXT".to_string(),
-                0x0007_0000 => "VXSYM_DATA".to_string(),
-                0x0009_0000 => "VXSYM_BSS".to_string(),
-                other => format!("{other:#010x}"),
-            };
-            let name_ptr_arg = sym_map.name_or_hex(entry.name_ptr);
-            let value_name = sym_map.name_or_hex(entry.value);
-            writeln!(out, "\tVXSYM\t{name_ptr_arg}, {value_name}, {type_arg}").unwrap();
-            off += 16;
-            continue;
-        }
-        // `_identifier\0` symbol name, or a plain `identifier\0` referenced
-        // by an SMV entry. Its label was already emitted at the top of the
-        // loop. Skip if any label falls inside the string bytes; those
-        // intermediate bytes need individual labels that db would swallow.
-        let name_string = (ctx.symtab.name_strings.get(&va).map(|n| format!("_{n}")))
-            .or_else(|| ctx.symtab.plain_name_strings.get(&va).cloned());
-        if let Some(name) = name_string {
-            let str_len = name.len() + 1; // name + NUL
-            if off + str_len <= len
-                && sym_map
-                    .first_label_inside(ctx.fw.offset_to_va(off), str_len)
-                    .is_none()
-            {
-                writeln!(out, "\tdb\t\"{name}\", 0").unwrap();
-                off += str_len;
-                continue;
-            }
-        }
-        // Table-size expression: when this is the first dword of a symbol
-        // whose name is <base>Size / <base>Cnt / <base>Count / <base>Len /
-        // <base>Length / <base>Num, <base> precedes it, and the value
-        // divides (this_va - base_va) into a byte count or a power-of-two row
-        // size of at least 4, emit a NASM expression instead of a raw literal
-        // so the size stays live.
-        if va == current_sym_start_va && row_fits(4) {
-            let word = read_u32_le(content, off);
-            let size_expr = ["Size", "Cnt", "Count", "Len", "Length", "Num"]
-                .iter()
-                .find_map(|&suffix| {
-                    let base = current_sym_name.strip_suffix(suffix)?;
-                    let &base_va = name_to_va.get(base)?;
-                    let diff = va.checked_sub(base_va).filter(|&d| d != 0)?;
-                    let div = diff.checked_div(word)?;
-                    if diff % word == 0 && (div == 1 || div >= 4 && div.is_power_of_two()) {
-                        // Name the labels as emitted, not the raw VxWorks
-                        // names, which an annotation or sanitize_sym may
-                        // have changed.
-                        let label = |va, raw| sanitize_sym(ctx.annotations.function_name(va, raw));
-                        let this = label(current_sym_start_va, current_sym_name);
-                        let base = label(base_va, base);
-                        Some(if div == 1 {
-                            format!("({this} - {base})")
-                        } else {
-                            format!("({this} - {base}) / {div}")
-                        })
-                    } else {
-                        None
-                    }
-                });
-            if let Some(expr) = size_expr {
-                writeln!(out, "\tdd\t{expr}").unwrap();
-                off += 4;
-                continue;
-            }
-        }
-
-        // C string literal: when code references this VA as a pointer (e.g.
-        // `push OFFSET addr` before printf), and the bytes form a valid
-        // printable C string, emit as db "...", 0.
-        // For labeled VAs (referenced by code): minimum 2 chars.
-        // For unlabeled VAs embedded in data: minimum 4 chars to reduce
-        // false positives from short byte coincidences.
-        // Suppress C-string detection when the 4 bytes at this aligned offset
-        // form a valid firmware VA; those are function/data pointers, not strings.
-        // Only applies when the VA is actually labeled; unlabeled VA-shaped values
-        // (e.g. instruction-interior targets suppressed by collect_data_pointer_targets)
-        // are not real pointers and should not block cstring emission.
-        let looks_like_ptr = row_fits(4) && {
-            let w = read_u32_le(content, off);
-            ctx.fw.contains_va(w)
-                && (sym_map.auto_labels.contains(&w) || ctx.symtab.symbols.contains_key(&w))
-        };
-        // Struct-table symbols use fixed-width macro rows; bytes that look
-        // like short strings are field values, not embedded string literals.
-        let in_struct_table = off.is_multiple_of(4)
-            && matches!(
-                current_sym_name,
-                "dumppkt_group_dispatch_tbl" | "dbElementLkup" | "PcoCmdTbl" | "ocp_initialized"
-            );
-        // A VA with a VxWorks symbol, auto label, or annotation label is
-        // high-confidence: a short printable+NUL run there is a string
-        // (e.g. facility tags FAC_SMG="SMG", FAC_PMUS="SRV", or a bare "\n"
-        // printf fragment), so allow a single char.
-        let va_is_labeled = sym_map.auto_labels.contains(&va)
-            || ctx.annotations.labels.contains_key(&va)
-            || ctx.symtab.symbols.contains_key(&va);
-        // In a null-terminated string pool the byte immediately before the
-        // current offset is 0x00 (end of a prior string), so short entries
-        // like "%d" are unambiguously strings, not data coincidences.
-        let prev_is_nul = off > 0 && content[off - 1] == 0x00;
-        let min_str_len = if va_is_labeled {
-            1
-        } else if prev_is_nul {
-            2
-        } else {
-            4
-        };
-        if !looks_like_ptr && !in_struct_table {
-            if let Some(str_total_len) = cstring_len(content, off, min_str_len, is_db_text_byte)
-                && off + str_total_len <= len
-            {
-                // Find first interior label that should split this string.
-                if let Some(k) = sym_map.first_label_inside(va, str_total_len) {
-                    // Emit bytes up to the split label without a NUL terminator.
-                    let s = escape_for_nasm(&content[off..off + k]);
-                    writeln!(out, "\tdb\t{s}").unwrap();
-                    off += k;
-                } else {
-                    let s = escape_for_nasm(&content[off..off + str_total_len - 1]);
-                    writeln!(out, "\tdb\t{s}, 0").unwrap();
-                    off += str_total_len;
-                }
-                continue;
-            }
-            // Non-NUL-terminated string: emit as a bare db string when the
-            // printable run is long enough to be unambiguously a string.
-            // Minimum 12 chars to keep false-positive risk low.
-            let str_len = text_run_len(content, off, is_db_text_byte);
-            if str_len >= 12 {
-                let emit_len = sym_map.first_label_inside(va, str_len).unwrap_or(str_len);
-                let s = escape_for_nasm(&content[off..off + emit_len]);
-                writeln!(out, "\tdb\t{s}").unwrap();
-                off += emit_len;
-                continue;
-            }
-        }
-
-        // VC_ENTRY: 4-dword row of a vc_table_N structure.
-        // Each dword is a small value (< 0x1000) or the row terminator (0xffffffff).
-        // Only emit inside vc_table_* symbol regions (which the sentinel
-        // flag implies) to avoid false positives.
-        if current_sym_has_vc_sentinel
-            && row_fits(16)
-            && ![4, 8, 12].iter().any(|k| insns.contains_key(&(off + k)))
-        {
-            let d: [u32; 4] = read_dwords(content, off);
-            if d.iter().all(|&w| w == 0xffffffff || w < 0x1000) {
-                let args = d.map(|w| (w as i32).to_string()).join(", ");
-                writeln!(out, "\tVC_ENTRY\t{args}").unwrap();
-                off += 16;
-                continue;
-            }
-        }
-
-        // EMU387_ENTRY: 4-dword row of the emu387 instruction emulator dispatch table.
-        if row_fits_named(16) && is_emu387_entry(ctx.fw, off) {
-            let d: [u32; 4] = read_dwords(content, off);
-            emit_inner_label_equs(&mut out, &sym_map, va, 16);
-            let mnemonic = sym_map.name_or_hex(d[0]);
-            writeln!(
-                out,
-                "\tEMU387_ENTRY\t{mnemonic}, {:#010x}, {:#010x}, {:#010x}",
-                d[1], d[2], d[3]
-            )
-            .unwrap();
-            last_row = Row::Emu387;
-            off += 16;
-            continue;
-        }
-
-        // CTYPE_ENTRY: 3-dword row of the __ctype parameter-type dispatch table.
-        // Layout: {descriptor_ptr, type_id, proc_func}
-        // d[0] → firmware VA (descriptor); d[2] → named proc_* handler function.
-        if row_fits(12) {
-            let d: [u32; 3] = read_dwords(content, off);
-            let d2_name = sym_map.name_for(d[2]);
-            let is_ctype_entry = ctx.fw.contains_va(d[0])
-                && ctx.fw.contains_va(d[2])
-                && d2_name.as_deref().is_some_and(|n| n.starts_with("proc_"));
-            if is_ctype_entry {
-                let d0 = sym_map.name_or_hex(d[0]);
-                writeln!(
-                    out,
-                    "\tCTYPE_ENTRY\t{d0}, {:#010x}, {}",
-                    d[1],
-                    d2_name.unwrap()
-                )
-                .unwrap();
-                off += 12;
-                continue;
-            }
-        }
-
-        // PPP_ENTRY: 6-dword struct protent row {protocol_id, init, input, protrej, printpkt, name_ptr}.
-        // d[0] → protocol_id (0 < x < 0x10000); d[1..4] → named TEXT handlers; d[5] → name string VA.
-        if row_fits_named(24) {
-            let d: [u32; 6] = read_dwords(content, off);
-            let is_ppp_entry = d[0] > 0
-                && d[0] < 0x10000
-                && (1..5).all(|i| ctx.symtab.symbols.contains_key(&d[i]))
-                && ctx.fw.contains_va(d[5]);
-            if is_ppp_entry {
-                emit_inner_label_equs(&mut out, &sym_map, va, 24);
-                let name = sym_map.name_or_hex(d[5]);
-                let funcs: Vec<String> = (1..5).map(|i| sym_map.name_or_hex(d[i])).collect();
-                writeln!(
-                    out,
-                    "\tPPP_ENTRY\t{:#010x}, {}, {}",
-                    d[0],
-                    funcs.join(", "),
-                    name
-                )
-                .unwrap();
-                off += 24;
-                continue;
-            }
-        }
-
-        // CMD_ENTRY: 6-dword CLI command table row {name_ptr, access_flags, cmd, usg, help, extra}.
-        // d[2] → cmd_* handler; d[3] → usg_* usage string; d[4] → help_* help handler.
-        // These rows emit no interior equs, so reject any label inside.
-        if row_fits(24) {
-            let d: [u32; 6] = read_dwords(content, off);
-            let n2 = sym_map.name_for(d[2]);
-            let n3 = sym_map.name_for(d[3]);
-            let n4 = sym_map.name_for(d[4]);
-            let is_cmd_entry = ctx.fw.contains_va(d[0])
-                && n2.as_deref().is_some_and(|n| n.starts_with("cmd_"))
-                && n3.as_deref().is_some_and(|n| n.starts_with("usg_"))
-                && n4.as_deref().is_some_and(|n| n.starts_with("help_"));
-            if is_cmd_entry {
-                let d0 = sym_map.name_or_hex(d[0]);
-                writeln!(
-                    out,
-                    "\tCMD_ENTRY\t{d0}, {:#010x}, {}, {}, {}, {:#010x}",
-                    d[1],
-                    n2.unwrap(),
-                    n3.unwrap(),
-                    n4.unwrap(),
-                    d[5]
-                )
-                .unwrap();
-                last_row = Row::Cmd;
-                off += 24;
-                continue;
-            }
-        }
-
-        // CMD_GROUP: 6-dword CLI command group table row {name_ptr, flags, usg, subtable_ptr, d4, d5}.
-        // d[2] → usg_* usage string; d[3] → pointer to CMD_ENTRY subtable.
-        // These rows emit no interior equs, so reject any label inside.
-        if row_fits(24) {
-            let d: [u32; 6] = read_dwords(content, off);
-            let n2 = sym_map.name_for(d[2]);
-            let is_cmd_group = ctx.fw.contains_va(d[0])
-                && n2.as_deref().is_some_and(|n| n.starts_with("usg_"))
-                && ctx.fw.contains_va(d[3]);
-            if is_cmd_group {
-                let d0 = sym_map.name_or_hex(d[0]);
-                let d3 = sym_map.name_or_hex(d[3]);
-                writeln!(
-                    out,
-                    "\tCMD_GROUP\t{d0}, {:#010x}, {}, {d3}, {:#010x}, {:#010x}",
-                    d[1],
-                    n2.unwrap(),
-                    d[4],
-                    d[5]
-                )
-                .unwrap();
-                last_row = Row::Cmd;
-                off += 24;
-                continue;
-            }
-        }
-
-        // VTABLE_ENTRY: 2-dword C++ virtual function table slot {vbase_offset, func}.
-        // Only emit within _vt$* symbol regions where d[1] is a named function and
-        // d[0] is a small offset (<0x10000); this covers both zero and non-zero vbase
-        // adjustments used by multiple-inheritance vtables.
-        if current_sym_name.starts_with("_vt$") && row_fits(8) {
-            let d0 = read_u32_le(content, off);
-            let d1 = read_u32_le(content, off + 4);
-            if d0 < 0x10000
-                && let Some(d1_name) = sym_map.name_for(d1)
-            {
-                writeln!(out, "\tVTABLE_ENTRY\t{d0:#010x}, {d1_name}").unwrap();
-                off += 8;
-                continue;
-            }
-        }
-
-        // FRU_SENTINEL: {0, code} terminator after the last FRU_ENTRY, with
-        // 0 < code < 0x10000.
-        if prev_row == Row::Fru && current_sym_name.starts_with("FRUS_") && row_fits(8) {
-            let d0 = read_u32_le(content, off);
-            let d1 = read_u32_le(content, off + 4);
-            if d0 == 0 && d1 > 0 && d1 < 0x10000 {
-                writeln!(out, "\tFRU_SENTINEL\t{d1:#010x}").unwrap();
-                off += 8;
-                continue;
-            }
-        }
-
-        // FRU_ENTRY: 2-dword FRU descriptor table row {name_ptr, fru_code}.
-        // Only emit within FRUS_* symbol regions.
-        if current_sym_name.starts_with("FRUS_") && row_fits(8) {
-            let d0 = read_u32_le(content, off);
-            let d1 = read_u32_le(content, off + 4);
-            if ctx.fw.contains_va(d0) && d1 < 0x10000 {
-                let d0_name = sym_map.name_or_hex(d0);
-                writeln!(out, "\tFRU_ENTRY\t{d0_name}, {d1:#010x}").unwrap();
-                last_row = Row::Fru;
-                off += 8;
-                continue;
-            }
-        }
-
-        // PMUS_ENTRY: 3-dword pmus command table row {command_code, handler, reserved}.
-        // Only emit within pmuscmdtbl: d[0] is a large command code, d[1] is a named handler,
-        // d[2] is reserved (0). Interior auto-labels in d[0] (split db bytes) use equ offsets.
-        if current_sym_name == "pmuscmdtbl" && row_fits_named(12) {
-            let d: [u32; 3] = read_dwords(content, off);
-            if d[0] > 0x10000 && ctx.symtab.symbols.contains_key(&d[1]) && d[2] == 0 {
-                emit_inner_label_equs(&mut out, &sym_map, va, 12);
-                let handler = sym_map.name_or_hex(d[1]);
-                writeln!(out, "\tPMUS_ENTRY\t{:#010x}, {}", d[0], handler).unwrap();
-                off += 12;
-                continue;
-            }
-        }
-
-        // SDR_ENTRY / SDR_ENTRY_RAW: 32-byte Sdrr records.
-        // Known named types (valid printable name): → SDR_ENTRY.
-        // Known unnamed types (raw dword + 12 zero bytes): → SDR_ENTRY_RAW.
-        if row_fits_named(32) {
-            let magic = read_u32_le(content, off);
-            if matches!(magic, 0x11015aa5 | 0x12015aa5 | 0xc0015aa5) {
-                let d1 = read_u32_le(content, off + 4);
-                let d2 = read_u32_le(content, off + 8);
-                let d3 = read_u32_le(content, off + 12);
-                let name_field = &content[off + 16..off + 32];
-                let name = padded_name(name_field, |b| (0x20..=0x7e).contains(&b));
-                // Unnamed: first 4 bytes are a raw value, bytes 4..16 all zero.
-                let valid_raw = name.is_none() && name_field[4..].iter().all(|&b| b == 0);
-                if name.is_some() || valid_raw {
-                    emit_inner_label_equs(&mut out, &sym_map, va, 32);
-                    if let Some(name) = name {
-                        let name = escape_for_nasm(name);
-                        writeln!(
-                            out,
-                            "\tSDR_ENTRY\t{magic:#010x}, {d1:#010x}, {d2:#010x}, {d3:#010x}, {name}"
-                        )
-                        .unwrap();
-                    } else {
-                        let val = read_u32_le(name_field, 0);
-                        writeln!(out, "\tSDR_ENTRY_RAW\t{magic:#010x}, {d1:#010x}, {d2:#010x}, {d3:#010x}, {val:#010x}").unwrap();
-                    }
-                    off += 32;
-                    continue;
-                }
-            }
-        }
-
-        // LM80_ENTRY: 64-byte Sdrr full-sensor record (magic 0x01015aa5).
-        // Layout: dd magic; dd d1..d11; 16-byte null-padded name.
-        if row_fits_named(64) {
-            let magic = read_u32_le(content, off);
-            if magic == 0x01015aa5 {
-                let name_field = &content[off + 48..off + 64];
-                if let Some(name) = padded_name(name_field, |b| (0x20..=0x7e).contains(&b)) {
-                    emit_inner_label_equs(&mut out, &sym_map, va, 64);
-                    let dwords: [u32; 11] = read_dwords(content, off + 4);
-                    let args = dwords.map(|d| format!("{d:#010x}")).join(", ");
-                    let name = escape_for_nasm(name);
-                    writeln!(out, "\tLM80_ENTRY\t{args}, {name}").unwrap();
-                    off += 64;
-                    continue;
-                }
-            }
-        }
-
-        // FL_DIR_ENTRY: 32-byte flash partition descriptor in flDirLayout.
-        // Layout: dd base_offset; 20B null-padded name; dd type; dd size_mask.
-        if current_sym_name == "flDirLayout" && row_fits_named(32) {
-            let base_offset = read_u32_le(content, off);
-            let name_field = &content[off + 4..off + 24];
-            if let Some(name) = padded_name(name_field, |b| (0x21..=0x7e).contains(&b))
-                && !name.is_empty()
-            {
-                let type_ = read_u32_le(content, off + 24);
-                let size_mask = read_u32_le(content, off + 28);
-                emit_inner_label_equs(&mut out, &sym_map, va, 32);
-                let name = escape_for_nasm(name);
-                writeln!(
-                    out,
-                    "\tFL_DIR_ENTRY\t{base_offset:#010x}, {type_:#010x}, {size_mask:#010x}, {name}"
-                )
-                .unwrap();
-                off += 32;
-                continue;
-            }
-        }
-
-        // DIAG_ENTRY: 5-dword diagnostic table row {group, id, func, period, enabled}.
-        if current_sym_name == "diagtbl" && row_fits_named(20) {
-            let d: [u32; 5] = read_dwords(content, off);
-            if ctx.fw.contains_va(d[2]) && d[0] < 0x10000 && d[1] < 0x10000 && d[4] <= 1 {
-                // Interior auto-labels (e.g. code that reads individual fields) can't be
-                // emitted as position markers inside the macro; define them as equ offsets.
-                emit_inner_label_equs(&mut out, &sym_map, va, 20);
-                let func = sym_map.name_or_hex(d[2]);
-                writeln!(
-                    out,
-                    "\tDIAG_ENTRY\t{:#010x}, {:#010x}, {}, {:#010x}, {:#010x}",
-                    d[0], d[1], func, d[3], d[4]
-                )
-                .unwrap();
-                last_row = Row::Diag;
-                off += 20;
-                continue;
-            }
-        }
-
-        // DISPATCH_ENTRY: 2-dword dispatch row {group_id, handler}.
-        if current_sym_name == "dumppkt_group_dispatch_tbl" && row_fits_named(8) {
-            let d: [u32; 2] = read_dwords(content, off);
-            if d[0] < 0x100 && ctx.fw.contains_va(d[1]) {
-                emit_inner_label_equs(&mut out, &sym_map, va, 8);
-                let handler = sym_map.name_or_hex(d[1]);
-                writeln!(out, "\tDISPATCH_ENTRY\t{:#010x}, {}", d[0], handler).unwrap();
-                off += 8;
-                continue;
-            }
-        }
-
-        // DBELEMENT_ENTRY: 5-dword element lookup row {id, f2, f3, f4, handler}.
-        if current_sym_name == "dbElementLkup" && row_fits_named(20) {
-            let d: [u32; 5] = read_dwords(content, off);
-            if d[0] <= 0x20 && d[1] <= 4 && d[2] <= 1 && d[3] <= 2 && ctx.fw.contains_va(d[4]) {
-                emit_inner_label_equs(&mut out, &sym_map, va, 20);
-                let handler = sym_map.name_or_hex(d[4]);
-                writeln!(
-                    out,
-                    "\tDBELEMENT_ENTRY\t{:#010x}, {:#010x}, {:#010x}, {:#010x}, {}",
-                    d[0], d[1], d[2], d[3], handler
-                )
-                .unwrap();
-                off += 20;
-                continue;
-            }
-        }
-
-        // PCO_CMD_ENTRY / PCO_CMD_SENTINEL: 3-dword PCO command table row or terminator.
-        if current_sym_name == "PcoCmdTbl" && row_fits_named(12) {
-            let d: [u32; 3] = read_dwords(content, off);
-            if d[0] == 0 && d[1] == 0 && d[2] == 0 {
-                writeln!(out, "\tPCO_CMD_SENTINEL").unwrap();
-                off += 12;
-                continue;
-            }
-            if d[0] > 0x10000 && ctx.fw.contains_va(d[1]) && d[2] == 0 {
-                emit_inner_label_equs(&mut out, &sym_map, va, 12);
-                let handler = sym_map.name_or_hex(d[1]);
-                writeln!(out, "\tPCO_CMD_ENTRY\t{:#010x}, {}", d[0], handler).unwrap();
-                off += 12;
-                continue;
-            }
-        }
-
-        // OCP_ENTRY: 3-dword OCP type dispatch row {type_code, 0, handler}.
-        if current_sym_name == "ocp_initialized" && row_fits_named(12) {
-            let d: [u32; 3] = read_dwords(content, off);
-            if d[0] >> 24 == 0x02 && d[1] == 0 && ctx.fw.contains_va(d[2]) {
-                emit_inner_label_equs(&mut out, &sym_map, va, 12);
-                let type_code = format!("{:#010x}", d[0]);
-                let handler = sym_map.name_or_hex(d[2]);
-                writeln!(out, "\tOCP_ENTRY\t{}, {}", type_code, handler).unwrap();
-                off += 12;
-                continue;
-            }
-        }
-
-        // STAT_ENTRY: 4-dword statistics table row {0, name_ptr, stat_code, 0}.
-        if current_sym_name == "statTbl" && row_fits_named(16) {
-            let d: [u32; 4] = read_dwords(content, off);
-            if d[0] == 0 && ctx.fw.contains_va(d[1]) && d[2] != 0 && d[3] == 0 {
-                emit_inner_label_equs(&mut out, &sym_map, va, 16);
-                let name = sym_map.name_or_hex(d[1]);
-                writeln!(out, "\tSTAT_ENTRY\t{}, {:#010x}", name, d[2]).unwrap();
-                off += 16;
-                // The table has no terminator row; mark its end where a symbol follows.
-                if ctx.symtab.symbols.contains_key(&ctx.fw.offset_to_va(off)) {
-                    writeln!(out, "\t; end of statTbl").unwrap();
-                }
-                continue;
-            }
-        }
-
-        // MBM_ENTRY: 6-dword MBM parameter row {id, enabled, type, value, d4, d5}.
-        if (current_sym_name == "mbm_table" || current_sym_name == "blank_table")
-            && row_fits_named(24)
-        {
-            let d: [u32; 6] = read_dwords(content, off);
-            if d[0] < 0x10000 {
-                emit_inner_label_equs(&mut out, &sym_map, va, 24);
-                writeln!(
-                    out,
-                    "\tMBM_ENTRY\t{:#010x}, {:#010x}, {:#010x}, {:#010x}, {:#010x}, {:#010x}",
-                    d[0], d[1], d[2], d[3], d[4], d[5]
-                )
-                .unwrap();
-                off += 24;
-                continue;
-            }
-        }
-
-        // diag_param_labels rows: 13 dwords {group, id, name, count,
-        // params[8], link}. DIAG_PARAM takes the first `count` params,
-        // and the rest must be zero. DIAG_PARAM_DEFAULT is the catch-all row:
-        // group, id, count and link zero, and all 8 params the same handler.
-        if current_sym_name == "diag_param_labels" && row_fits_named(52) {
-            let d: [u32; 13] = read_dwords(content, off);
-            let count = d[3] as usize;
-            let line = if d[0] < 0x10000
-                && count <= 8
-                && ctx.fw.contains_va(d[2])
-                && (count..8).all(|i| d[4 + i] == 0)
-            {
-                // group, id, name, params[0..count], link
-                let mut args = vec![
-                    format!("{:#010x}", d[0]),
-                    format!("{:#010x}", d[1]),
-                    sym_map.name_or_hex(d[2]),
-                ];
-                args.extend(d[4..4 + count].iter().map(|&p| sym_map.name_or_hex(p)));
-                args.push(sym_map.name_or_hex(d[12]));
-                Some(format!("DIAG_PARAM\t{}", args.join(", ")))
-            } else if d[0] == 0
-                && d[1] == 0
-                && count == 0
-                && d[12] == 0
-                && d[4] != 0
-                && d[4..12].iter().all(|&p| p == d[4])
-            {
-                let name = sym_map.name_or_hex(d[2]);
-                let handler = sym_map.name_or_hex(d[4]);
-                Some(format!("DIAG_PARAM_DEFAULT\t{name}, {handler}"))
-            } else {
-                None
-            };
-            if let Some(line) = line {
-                emit_inner_label_equs(&mut out, &sym_map, va, 52);
-                writeln!(out, "\t{line}").unwrap();
-                off += 52;
-                continue;
-            }
-        }
-
-        // Misaligned firmware-VA pointer: 4 bytes at the current offset (not
-        // 4-byte aligned) form a labeled VA. This occurs with switch tables
-        // whose base address is not dword-aligned (e.g. `jmp dword [reg*4 +
-        // base]` where base & 3 != 0). collect_data_pointer_targets only
-        // scans dword-aligned offsets, so the entries are missed; however
-        // collect_branch_targets walks the table from its actual base offset
-        // and adds the targets to auto_labels. Emit as `dd L_0x...` so the
-        // label is referenced and the generated code-after-term label survives.
-        if !off.is_multiple_of(4)
-            && off + 4 <= len
-            && sym_map
-                .first_label_inside(ctx.fw.offset_to_va(off), 4)
-                .is_none()
-        {
-            let word = read_u32_le(content, off);
-            if sym_map.is_known_va(word) {
-                writeln!(out, "\tdd\t{}", sym_map.name_or_hex(word)).unwrap();
-                off += 4;
-                continue;
-            }
-        }
-
-        // Alignment NOP patterns in data regions (gap-filling didn't reach these).
-        // NOP1 run: 0x90 × N. Compress to `times N nop` when N > 1.
-        // Skip when the 0x90 is a data byte rather than a padding NOP:
-        // the low byte of a firmware VA pointer, or the start of a
-        // dword the dd emitter accepts.
-        if content[off] == 0x90
-            && !(off.is_multiple_of(4)
-                && off + 4 <= len
-                && ctx.fw.contains_va(read_u32_le(content, off)))
-            && !dword_fits_dd(off, ctx, &sym_map)
-        {
-            let z = byte_run_len(ctx, &sym_map, off, |_| false);
-            if z == 1 {
-                writeln!(out, "\tnop").unwrap();
-            } else {
-                writeln!(out, "\ttimes {z} nop").unwrap();
-            }
-            off += z;
-            continue;
-        }
-        // STUB_FUNC: push ebp / mov ebp,esp / mov esp,ebp / pop ebp / ret
-        const STUB_FUNC_BYTES: &[u8] = &[0x55, 0x89, 0xe5, 0x89, 0xec, 0x5d, 0xc3];
-        if content[off..].starts_with(STUB_FUNC_BYTES)
-            && sym_map
-                .first_label_inside(ctx.fw.offset_to_va(off), 7)
-                .is_none()
-        {
-            writeln!(out, "\tSTUB_FUNC").unwrap();
-            off += 7;
-            continue;
-        }
-
-        // LEA ESI alignment NOPs: emit via NOPn macro. padding_nop_len also
-        // matches 0x90 and jmp-over-NOP runs, which stay as they are.
-        if content[off] == 0x8d {
-            let n = padding_nop_len(&content[off..]);
-            if n > 0
-                && sym_map
-                    .first_label_inside(ctx.fw.offset_to_va(off), n)
-                    .is_none()
-            {
-                writeln!(out, "\tNOP{n}").unwrap();
-                off += n;
-                continue;
-            }
-        }
-        // jmp-over-NOP: `eb N` followed by N 0x90 bytes.
-        if let Some(total) = nop_jmp_len(&content[off..])
-            && sym_map
-                .first_label_inside(ctx.fw.offset_to_va(off), total)
-                .is_none()
-        {
-            writeln!(out, "\tNOP_JMP {}", total - 2).unwrap();
-            off += total;
-            continue;
-        }
-
-        // Zero rows terminating a CMD_ENTRY/CMD_GROUP (6 dwords), EMU387_ENTRY
-        // (4 dwords) or DIAG_ENTRY (5 dwords) table.
-        let sentinel = match prev_row {
-            Row::Cmd => Some(("CMD_SENTINEL", 24)),
-            Row::Emu387 => Some(("EMU387_SENTINEL", 16)),
-            Row::Diag => Some(("DIAG_SENTINEL", 20)),
-            _ => None,
-        };
-        if let Some((name, size)) = sentinel
-            && row_fits(size)
-            && content[off..off + size].iter().all(|&b| b == 0)
-        {
-            writeln!(out, "\t{name}").unwrap();
-            off += size;
-            continue;
-        }
-
-        // FPU float constants: addresses referenced by `fld qword` or `fld dword`
-        // instructions. Emit before the zero-padding handler so the zero scanner
-        // cannot consume the low-order zero bytes of the mantissa as padding.
-        if fpu_f64_addrs.contains(&va)
-            && off + 8 <= len
-            && sym_map
-                .first_label_inside(ctx.fw.offset_to_va(off), 8)
-                .is_none()
-        {
-            let bits_val = u64::from_le_bytes(content[off..off + 8].try_into().unwrap());
-            writeln!(out, "\tdq\t{}", f64_literal(bits_val)).unwrap();
-            off += 8;
-            continue;
-        }
-        if fpu_f32_addrs.contains(&va)
-            && off + 4 <= len
-            && sym_map
-                .first_label_inside(ctx.fw.offset_to_va(off), 4)
-                .is_none()
-        {
-            let bits_val = read_u32_le(content, off);
-            writeln!(out, "\tdd\t{}", f32_literal(bits_val)).unwrap();
-            off += 4;
-            continue;
-        }
-
-        // 80-bit extended-precision float triplet (Diab software-FP library layout:
-        // dword0=mant_lo (bits 31:0), dword1=mant_hi (bits 63:32, integer bit at
-        // bit31), dword2=exp_word ((sign<<31)|(biased_exp & 0x7fff)).
-        // Checked before the zero-padding handler so entries with ml=0 are not
-        // consumed as zero-padding runs.
-        // Guard: require at least 2 consecutive matching triplets (lookahead) unless
-        // we are already inside a confirmed float run; this prevents false positives on
-        // isolated triplet-shaped data.
-        // Read a candidate (mant_lo, mant_hi, exp_word) triplet at `base`.
-        let read_triplet = |base: usize| -> Option<(u32, u32, u32)> {
-            if !base.is_multiple_of(4) || base + 12 > len {
-                return None;
-            }
-            if insns.contains_key(&(base + 4)) || insns.contains_key(&(base + 8)) {
-                return None;
-            }
-            Some((
-                read_u32_le(content, base),
-                read_u32_le(content, base + 4),
-                read_u32_le(content, base + 8),
-            ))
-        };
-        // Normal triplet: biased-exp in range, integer bit set in mh.
-        // Bits 30:15 of exp_word must be zero; bit 31 is the sign bit;
-        // bits 14:0 are the 15-bit biased exponent (bias 16383).
-        // [0x3c01, 0x43fe] is the f64 normal exponent range (~2.2e-308 to
-        // ~1.8e308), so the value comment is never 0.
-        let is_normal = |(ml, mh, ew): (u32, u32, u32)| -> bool {
-            let biased = ew & 0x7fff;
-            ew & 0x7fff8000 == 0
-                && (0x3c01..=0x43fe).contains(&biased)
-                && mh & 0x80000000 != 0
-                && !ctx.fw.contains_va(mh)
-                && !ctx.fw.contains_va(ml)
-        };
-        // Zero sentinel: the 0.0 entry between the negative and positive
-        // halves of a Diab table, encoded as (0, 0, 0x00010000). Bit 16 of
-        // exp_word fails the normal guard, so match it exactly. It starts a
-        // run only when a normal triplet follows, not another sentinel.
-        let next_normal = read_triplet(off + 12).is_some_and(is_normal);
-        if let Some(t @ (ml, mh, ew)) = read_triplet(off)
-            && (is_normal(t) || t == (0, 0, 0x0001_0000))
-            && sym_map
-                .first_label_inside(ctx.fw.offset_to_va(off), 12)
-                .is_none()
-            && (prev_row == Row::Float || next_normal)
-        {
-            let fval = ext80_to_f64(ew, mh, ml);
-            writeln!(
-                out,
-                "\tEXT80\t0x{ml:08x}, 0x{mh:08x}, 0x{ew:08x}\t; ≈ {fval}"
-            )
-            .unwrap();
-            off += 12;
-            last_row = Row::Float;
-            continue;
-        }
-
-        // Zero-padding run: compress N consecutive 0x00 bytes to `times N db 0x00`.
-        if content[off] == 0x00 {
-            let z = byte_run_len(ctx, &sym_map, off, |next| {
-                // Stop before FPU float constant targets and 4-byte-aligned
-                // firmware VA pointers; their low bytes may be 0x00 but they
-                // are not part of a zero-padding run.
-                let nva = ctx.fw.offset_to_va(next);
-                fpu_f64_addrs.contains(&nva)
-                    || fpu_f32_addrs.contains(&nva)
-                    || (next.is_multiple_of(4)
-                        && next + 4 <= len
-                        && ctx.fw.contains_va(read_u32_le(content, next)))
-            });
-            if z >= 4 {
-                if off.is_multiple_of(4) {
-                    // Emit aligned portion as dd 0x00000000, remainder as db.
-                    let dwords = z / 4;
-                    let rem = z % 4;
-                    if dwords == 1 {
-                        writeln!(out, "\tdd\t0x00000000").unwrap();
-                    } else {
-                        writeln!(out, "\ttimes {dwords} dd\t0x00000000").unwrap();
-                    }
-                    if rem == 1 {
-                        writeln!(out, "\tdb\t0x00").unwrap();
-                    } else if rem > 1 {
-                        writeln!(out, "\ttimes {rem} db\t0x00").unwrap();
-                    }
-                } else {
-                    writeln!(out, "\ttimes {z} db\t0x00").unwrap();
-                }
-                off += z;
-                continue;
-            }
-            // Single leading null at a 4-byte-aligned position followed by
-            // a printable run that extends past the 4-byte boundary: emit
-            // the null as a bare db so the next iteration sees the string.
-            // Without this, the generic dd emitter swallows \0+printable
-            // bytes as an opaque word (e.g. \0Unk → dd 0x6b6e5500) and
-            // splits the string (e.g. "Unknown" → dd + "nown...").
-            if z == 1
-                && off.is_multiple_of(4)
-                && text_run_len(content, off + 1, is_db_text_byte) >= 4
-            {
-                writeln!(out, "\tdb\t0x00").unwrap();
-                off += 1;
-                continue;
-            }
-        }
-
-        // Data: emit as dd if the dword qualifies.
-        if dword_fits_dd(off, ctx, &sym_map) {
-            let word = read_u32_le(content, off);
-            writeln!(out, "\tdd\t{}", sym_map.name_or_hex(word)).unwrap();
-            off += 4;
-        } else {
-            // Batch consecutive single-byte data up to 8 per line.
-            let stops_batch = |next_off: usize| {
-                let next_va = ctx.fw.offset_to_va(next_off);
-                // Don't eat bytes that qualify as a dd word or start a NOP pattern.
-                let nl = padding_nop_len(&content[next_off..len.min(next_off + 7)]);
-                insns.contains_key(&next_off)
-                    || sym_map.is_known_va(next_va)
-                    || ctx.annotations.comment(next_va).is_some()
-                    || ctx.symtab.entries.contains_key(&next_off)
-                    || (next_off.is_multiple_of(4)
-                        && next_off + 4 <= len
-                        && sym_map
-                            .first_label_inside(ctx.fw.offset_to_va(next_off), 4)
-                            .is_none())
-                    || (nl > 0
-                        && sym_map
-                            .first_label_inside(ctx.fw.offset_to_va(next_off), nl)
-                            .is_none())
-            };
-            let n = 1
-                + (off + 1..len.min(off + 8))
-                    .take_while(|&next_off| !stops_batch(next_off))
-                    .count();
-            writeln!(out, "{}", db_line(&content[off..off + n])).unwrap();
-            off += n;
-        }
+        .row();
+        emit_row(&mut out, &sym_map, va, &row);
+        last_row = row.kind;
+        off += row.len;
     }
 
     out
 }
 
-/// Define each auto-label that falls inside a `size`-byte macro row starting
-/// at `base_va`, relative to `$` (the row start). Call just before emitting
-/// the row.
-fn emit_inner_label_equs(out: &mut String, sym_map: &SymbolMap, base_va: u32, size: u32) {
-    for k in 1..size {
-        let inner_va = base_va + k;
-        if sym_map.auto_labels.contains(&inner_va) {
-            writeln!(out, "{} equ $ + {k}", label_for_va(inner_va)).unwrap();
-        }
-    }
+/// True if the symbol at `va` holds a 0xffffffff×4 row at a dword offset
+/// from its start, before the next symbol.
+fn has_vc_sentinel(ctx: &OutputContext, va: u32) -> bool {
+    let content = &ctx.fw.content;
+    let Some(start) = ctx.fw.va_to_offset(va) else {
+        return false;
+    };
+    let after = (Bound::Excluded(va), Bound::Unbounded);
+    let end = (ctx.symtab.symbols.range(after).next())
+        .and_then(|(&next_va, _)| ctx.fw.va_to_offset(next_va))
+        .unwrap_or(content.len());
+    (start..end.saturating_sub(15))
+        .step_by(4)
+        .any(|o| content[o..o + 16] == [0xff; 16])
+}
+
+/// Emit the xref comment of a label: its call `sites`, up to 6
+/// and then "+N more", each as the enclosing function and an offset when
+/// there is one.
+fn emit_xref(out: &mut String, ctx: &OutputContext, sites: &[u32]) {
+    const MAX_SHOWN: usize = 6;
+    let shown: Vec<String> = sites
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|&cva| match ctx.symtab.symbols.range(..=cva).next_back() {
+            Some((&fva, s)) => {
+                let fname = sanitize_sym(ctx.annotations.function_name(fva, &s.name));
+                format!("{fname}+{:#x}", cva - fva)
+            }
+            None => format!("{cva:#010x}"),
+        })
+        .collect();
+    let tail = if sites.len() > MAX_SHOWN {
+        format!(" (+{} more)", sites.len() - MAX_SHOWN)
+    } else {
+        String::new()
+    };
+    writeln!(out, "; xref: {}{}", shown.join(", "), tail).unwrap();
 }
 
 /// True if the dword at `off` can be emitted as one `dd`: 4-byte aligned, 4
@@ -1412,7 +1390,7 @@ fn dword_fits_dd(off: usize, ctx: &OutputContext, sym_map: &SymbolMap) -> bool {
     {
         return false;
     }
-    ctx.fw.contains_va(read_u32_le(content, off))
+    ctx.fw.is_aligned_va_dword(off)
         || !(1usize..4).any(|k| {
             let nl = padding_nop_len(&content[off + k..]);
             nl > 0
@@ -1421,6 +1399,18 @@ fn dword_fits_dd(off: usize, ctx: &OutputContext, sym_map: &SymbolMap) -> bool {
                     .first_label_inside(ctx.fw.offset_to_va(off + k), nl)
                     .is_none()
         })
+}
+
+/// Emit a data row at `va`, after defining each auto label inside it
+/// relative to `$`, the row start.
+fn emit_row(out: &mut String, sym_map: &SymbolMap, va: u32, row: &DataRow) {
+    for k in 1..row.len as u32 {
+        let inner_va = va + k;
+        if sym_map.auto_labels.contains(&inner_va) {
+            writeln!(out, "{} equ $ + {k}", label_for_va(inner_va)).unwrap();
+        }
+    }
+    writeln!(out, "\t{}", row.text).unwrap();
 }
 
 /// Emit the label defined at `va`, if any, and its annotation comment. A
@@ -1518,6 +1508,14 @@ fn ext80_to_f64(exp_word: u32, mant_hi: u32, mant_lo: u32) -> f64 {
     let frac = (mantissa as f64) * (2.0f64).powi(-63);
     let val = frac * (2.0f64).powi(biased_exp - 16383);
     if sign == 1 { -val } else { val }
+}
+
+/// Length of the LEA ESI alignment NOP at the start of `bytes`, which is
+/// emitted with a NOPn macro. The 0x90 and jmp-over-NOP forms that
+/// `padding_nop_len` also accepts are emitted as they are.
+fn lea_nop_len(bytes: &[u8]) -> Option<usize> {
+    let n = padding_nop_len(bytes);
+    (bytes[0] == 0x8d && n > 0).then_some(n)
 }
 
 /// Walk all code offsets and build a reverse call map:

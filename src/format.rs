@@ -77,7 +77,7 @@ impl SymbolMap<'_> {
 
     /// True if a symbol or named label falls strictly inside the `len` bytes
     /// at `va`. The table-row emitters ignore auto-labels, defining any
-    /// inside the row with `emit_inner_label_equs`.
+    /// inside the row with an `equ` in `emit_row`.
     pub fn has_named_label_inside(&self, va: u32, len: usize) -> bool {
         (1..len as u32).any(|k| self.is_named_va(va + k))
     }
