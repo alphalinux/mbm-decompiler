@@ -234,14 +234,6 @@ pub fn parse_symbol_table(fw: &Firmware) -> SymbolTable {
         .collect();
     name_va_map.retain(|va, _| referenced.contains(va));
 
-    eprintln!(
-        "Symbol table: {} symbols ({} entries, {} SMV entries, {} name strings, {} plain SMV names)",
-        symbols.len(),
-        entries.len(),
-        smv_entries.len(),
-        name_va_map.len(),
-        smv_plain_names.len()
-    );
     SymbolTable {
         symbols,
         entries,

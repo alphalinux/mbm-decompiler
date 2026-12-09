@@ -79,7 +79,14 @@ fn main() -> Result<()> {
 
     let symtab = vxworks::parse_symbol_table(&fw);
     let symbols = &symtab.symbols;
-    println!("Symbols: {}", symbols.len());
+    println!(
+        "Symbol table: {} symbols ({} entries, {} SMV entries, {} name strings, {} plain SMV names)",
+        symbols.len(),
+        symtab.entries.len(),
+        symtab.smv_entries.len(),
+        symtab.name_strings.len(),
+        symtab.plain_name_strings.len()
+    );
 
     let annotations = annotations::Annotations::load_from_dir(&args.annotations)?;
 
