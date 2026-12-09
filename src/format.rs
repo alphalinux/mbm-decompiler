@@ -289,12 +289,37 @@ fn replace_hex_imm(s: &str, va: u32, replacement: &str) -> String {
 /// Replace the first spelling of `va` in `op_str` with `replacement`,
 /// bracketed or not.
 fn replace_hex_va(op_str: &str, va: u32, replacement: &str) -> String {
-    for needle in &hex_needles(va) {
-        if op_str.contains(needle.as_str()) {
-            return op_str.replacen(needle, replacement, 1);
+    hex_needles(va)
+        .iter()
+        .find_map(|needle| replace_number(op_str, needle, replacement, |_| true))
+        .unwrap_or_else(|| op_str.to_string())
+}
+
+/// Replace the first `needle` in `s` that starts a whole number (no hex
+/// digit follows it) at a position `at_depth` accepts, given the `[...]`
+/// nesting depth there.
+fn replace_number(
+    s: &str,
+    needle: &str,
+    replacement: &str,
+    at_depth: impl Fn(i32) -> bool,
+) -> Option<String> {
+    let mut depth = 0;
+    for (i, c) in s.bytes().enumerate() {
+        match c {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        let end = i + needle.len();
+        if at_depth(depth)
+            && s.as_bytes()[i..].starts_with(needle.as_bytes())
+            && !s.as_bytes().get(end).is_some_and(u8::is_ascii_hexdigit)
+        {
+            return Some(format!("{}{replacement}{}", &s[..i], &s[end..]));
         }
     }
-    op_str.to_string()
+    None
 }
 
 /// The spellings of `va` NasmFormatter may produce: zero-padded and short.
@@ -303,22 +328,32 @@ fn hex_needles(va: u32) -> [String; 2] {
     [format!("{va:#010x}"), format!("{va:#x}")]
 }
 
-/// Find and replace the first occurrence of `needle` in `s` that is NOT
-/// inside `[...]` brackets. Returns `None` if no such occurrence exists.
+/// Replace the first whole-number `needle` in `s` outside `[...]`.
 fn replace_outside_brackets(s: &str, needle: &str, replacement: &str) -> Option<String> {
-    let mut depth: i32 = 0;
-    let chars = s.as_bytes();
-    let nlen = needle.len();
+    replace_number(s, needle, replacement, |depth| depth == 0)
+}
 
-    for i in 0..chars.len() {
-        match chars[i] {
-            b'[' => depth += 1,
-            b']' => depth -= 1,
-            _ => {}
-        }
-        if depth == 0 && s[i..].starts_with(needle) {
-            return Some(format!("{}{}{}", &s[..i], replacement, &s[i + nlen..]));
-        }
+#[cfg(test)]
+mod tests {
+    use super::{replace_hex_va, replace_outside_brackets};
+
+    #[test]
+    fn replaces_whole_numbers_only() {
+        assert_eq!(
+            replace_hex_va("push 0x10a0001", 0x10a000, "L"),
+            "push 0x10a0001"
+        );
+        assert_eq!(
+            replace_hex_va("mov eax,[0x10a000]", 0x10a000, "L"),
+            "mov eax,[L]"
+        );
+        assert_eq!(
+            replace_outside_brackets("mov [0x10a000],0x10a000", "0x10a000", "L"),
+            Some("mov [0x10a000],L".to_string())
+        );
+        assert_eq!(
+            replace_outside_brackets("push 0x10a0001", "0x10a000", "L"),
+            None
+        );
     }
-    None
 }
