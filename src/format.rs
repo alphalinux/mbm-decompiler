@@ -57,9 +57,26 @@ impl SymbolMap<'_> {
     }
 
     pub fn is_known_va(&self, va: u32) -> bool {
+        self.is_named_va(va) || self.auto_labels.contains(&va)
+    }
+
+    /// Distance from `va` to the first symbol or label strictly inside the
+    /// `len` bytes at `va`. A multi-byte directive must not swallow one.
+    pub fn first_label_inside(&self, va: u32, len: usize) -> Option<usize> {
+        (1..len).find(|&k| self.is_known_va(va + k as u32))
+    }
+
+    /// True if a symbol or named label falls strictly inside the `len` bytes
+    /// at `va`. The table-row emitters ignore auto-labels, defining any
+    /// inside the row with `emit_inner_label_equs`.
+    pub fn has_named_label_inside(&self, va: u32, len: usize) -> bool {
+        (1..len as u32).any(|k| self.is_named_va(va + k))
+    }
+
+    /// `is_known_va` without the auto-generated labels.
+    pub fn is_named_va(&self, va: u32) -> bool {
         self.by_va.contains_key(&va)
             || self.labels.contains_key(&va)
-            || self.auto_labels.contains(&va)
             || self.name_strings.contains_key(&va)
             || self.plain_name_strings.contains_key(&va)
     }
