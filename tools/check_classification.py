@@ -173,41 +173,22 @@ def line_for(addr):
 
 
 # ── classify ────────────────────────────────────────────────────────────────
-# Structured data macros emitted by the decompiler (numeric fields are values,
-# not standalone pointers). NOP* are padding, handled separately.
 _LABEL_RE = re.compile(r"^[A-Za-z_.@][\w.$@]*:")
-DATA_MACROS = {
-    "VXSYM",
-    "SMV",
-    "VC_ENTRY",
-    "EMU387_ENTRY",
-    "EMU387_SENTINEL",
-    "CTYPE_ENTRY",
-    "STAT_ENTRY",
-    "CMD_ENTRY",
-    "CMD_GROUP",
-    "CMD_SENTINEL",
-    "DIAG_ENTRY",
-    "DIAG_SENTINEL",
-    "DIAG_PARAM",
-    "DIAG_PARAM_DEFAULT",
-    "FRU_ENTRY",
-    "FRU_SENTINEL",
-    "MBM_ENTRY",
-    "PMUS_ENTRY",
-    "PPP_ENTRY",
-    "VTABLE_ENTRY",
-    "SDR_ENTRY",
-    "SDR_ENTRY_RAW",
-    "LM80_ENTRY",
-    "FL_DIR_ENTRY",
-    "DISPATCH_ENTRY",
-    "DBELEMENT_ENTRY",
-    "PCO_CMD_ENTRY",
-    "PCO_CMD_SENTINEL",
-    "OCP_ENTRY",
-}
 PAD_MACROS = {"NOP2", "NOP3", "NOP4", "NOP6", "NOP7", "NOP_JMP", "nop"}
+# Macros that expand to instructions, so their lines stay "insn".
+CODE_MACROS = {"STUB_FUNC"}
+
+
+def data_macros(path):
+    """The structured data macros (numeric fields are values, not standalone
+    pointers): every macro the prelude in `path` defines, other than the
+    padding and code ones."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        names = {m.group(1) for m in map(re.compile(r"%macro\s+(\w+)").match, f) if m}
+    return names - PAD_MACROS - CODE_MACROS
+
+
+DATA_MACROS = data_macros(nasm_path)
 
 
 def kind(u):
