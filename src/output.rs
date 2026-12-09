@@ -1608,9 +1608,14 @@ fn emit_insn(
         .join(" ");
     // Name a known EV7 CSR offset immediate after the bytes,
     // where tools/check_classification.py stops reading hex.
+    // Likewise a standard PC I/O port.
+    let next = insns.get(&(off + insn_len));
     let raw_hex = match crate::csr::csr_immediate_name(insn) {
         Some(name) => format!("{raw_hex}  {name}"),
-        None => raw_hex,
+        None => match crate::ioport::io_port_name(insn, next, sym_map) {
+            Some(name) => format!("{raw_hex}  {name}"),
+            None => raw_hex,
+        },
     };
     // If a branch/call target has no label, NASM emits an
     // R_386_PC8/PC32 relocation against the NULL symbol, which

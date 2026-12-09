@@ -14,6 +14,7 @@ mod csr;
 mod discover;
 mod firmware;
 mod format;
+mod ioport;
 mod labels;
 mod mmcr;
 mod output;
