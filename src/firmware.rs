@@ -2,7 +2,11 @@
 //! Firmware image loading and address translation.
 
 use anyhow::{Context, Result, bail};
+use iced_x86::Instruction;
+use std::collections::BTreeSet;
 use std::path::Path;
+
+use crate::x86::decode_insn_bits;
 
 /// VA of the first content byte of an MBM image. The loader maps file byte
 /// `f` to VA `f + 0x1070b8`, so the header occupies 0x1070b8..0x1070f8 and the
@@ -31,11 +35,7 @@ impl Firmware {
             bail!("File too small to be a firmware image");
         }
 
-        let data_size = u32::from_le_bytes(
-            raw[HDR_DATA_SIZE_OFF..HDR_DATA_SIZE_OFF + 4]
-                .try_into()
-                .unwrap(),
-        );
+        let data_size = read_u32_le(&raw, HDR_DATA_SIZE_OFF);
         if base_va.checked_add(data_size).is_none() {
             bail!("Content of {data_size:#x} bytes at {base_va:#x} does not fit below 4 GiB");
         }
@@ -55,11 +55,7 @@ impl Firmware {
     /// Convert a virtual address to a byte offset within `content`.
     pub fn va_to_offset(&self, va: u32) -> Option<usize> {
         let offset = va.checked_sub(self.base_va)? as usize;
-        if offset < self.content.len() {
-            Some(offset)
-        } else {
-            None
-        }
+        (offset < self.content.len()).then_some(offset)
     }
 
     /// Convert a byte offset within `content` to a virtual address.
@@ -69,8 +65,26 @@ impl Firmware {
 
     /// True if `va` is within the executable content range.
     pub fn contains_va(&self, va: u32) -> bool {
-        va >= self.base_va && ((va - self.base_va) as usize) < self.content.len()
+        self.va_to_offset(va).is_some()
     }
+
+    /// Decode the `bits`-bit instruction at content offset `off`. None if
+    /// `off` is past the end or the bytes are not a valid instruction.
+    pub fn decode(&self, off: usize, bits: u32) -> Option<Instruction> {
+        let insn = decode_insn_bits(self.content.get(off..)?, self.offset_to_va(off), bits);
+        (!insn.is_invalid()).then_some(insn)
+    }
+
+    /// `decode` at the width `bits_for` gives `off`.
+    pub fn decode_at(&self, off: usize, bit16_offsets: &BTreeSet<usize>) -> Option<Instruction> {
+        self.decode(off, bits_for(off, bit16_offsets))
+    }
+}
+
+/// Decode width for the instruction at content offset `off`: 16 if `off`
+/// is in `bit16_offsets`, otherwise 32.
+pub fn bits_for(off: usize, bit16_offsets: &BTreeSet<usize>) -> u32 {
+    if bit16_offsets.contains(&off) { 16 } else { 32 }
 }
 
 /// True for the bytes the string heuristics treat as C-string text:

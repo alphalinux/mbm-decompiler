@@ -23,7 +23,6 @@ use output::{
     OutputContext, build_asm_string, collect_referenced_auto_labels, compute_auto_labels,
     generate_output, insn_interior_labels, referenced_auto_labels, shadowed_code_starts,
 };
-use x86::decode_insn_bits;
 
 #[derive(Parser)]
 #[command(name = "mbm-decompiler")]
@@ -182,26 +181,8 @@ fn main() -> Result<()> {
 
     println!("Code offsets discovered: {}", code_offsets.len());
 
-    let data_bytes = fw.content.len()
-        - code_offsets
-            .iter()
-            .filter_map(|&off| {
-                if off >= fw.content.len() {
-                    return None;
-                }
-                let bits = if bit16_code_offsets.contains(&off) {
-                    16
-                } else {
-                    32
-                };
-                let insn = decode_insn_bits(&fw.content[off..], fw.offset_to_va(off), bits);
-                if insn.is_invalid() || insn.len() == 0 {
-                    None
-                } else {
-                    Some(insn.len())
-                }
-            })
-            .sum::<usize>();
+    let insn_map = discover::build_insn_map(&fw, &code_offsets, &bit16_code_offsets);
+    let data_bytes = fw.content.len() - insn_map.values().sum::<usize>();
     println!(
         "Data / uncovered bytes: {}  ({:.1}%)",
         data_bytes,
@@ -262,8 +243,7 @@ fn main() -> Result<()> {
             !auto_labels.contains(va)
                 && fw
                     .va_to_offset(*va)
-                    .map(|off| !shadowed.contains(&off))
-                    .unwrap_or(false)
+                    .is_some_and(|off| !shadowed.contains(&off))
         })
         .collect();
     auto_labels.extend(dead_entries.iter().copied());
@@ -287,9 +267,8 @@ fn main() -> Result<()> {
 
     // Step 2: drop interior labels with no symbolic reference; a must_keep
     // one is reachable only from dead or raw-byte code.
-    let insn_map_final = discover::build_insn_map(&fw, &code_offsets, &bit16_code_offsets);
     let mut changed = false;
-    for (&off, &len) in &insn_map_final {
+    for (&off, &len) in &insn_map {
         for delta in 1..len {
             let va = fw.offset_to_va(off + delta);
             if !sym_refs.contains(&va) && auto_labels.remove(&va) {

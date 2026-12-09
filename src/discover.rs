@@ -11,8 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use crate::firmware::{Firmware, cstring_len, is_str_byte, read_dwords, read_u32_le};
 use crate::vxworks::{SYM_TYPE_TEXT, Symbol, SymtabEntry, is_text_data_symbol};
 use crate::x86::{
-    decode_insn, decode_insn_bits, get_branch_target, is_block_terminator, is_call,
-    is_conditional_branch, is_loope_or_loopne,
+    get_branch_target, is_block_terminator, is_call, is_conditional_branch, is_loope_or_loopne,
 };
 
 /// Instructions that never appear in compiled C code: decoding one means the
@@ -63,16 +62,7 @@ pub fn discover_code(
 
         // Linear sweep from this entry point.
         let mut off = start_off;
-        loop {
-            if off >= fw.content.len() {
-                break;
-            }
-
-            let insn = decode_insn_bits(&fw.content[off..], fw.offset_to_va(off), bits);
-            if insn.is_invalid() || insn.len() == 0 {
-                break;
-            }
-
+        while let Some(insn) = fw.decode(off, bits) {
             // BCD/ASCII adjust instructions, enter, into, and null-byte pairs
             // (add [eax],al, opcode 0x00 0x00) never appear in compiled C
             // code; stop rather than decode garbage data.
@@ -238,9 +228,7 @@ pub fn fill_padding_gaps(
     // Flat coverage bitmap: O(1) contains check, avoids repeated BTree lookups.
     let mut coverage = vec![false; len];
     for &off in code_offsets.iter() {
-        if off < len {
-            coverage[off] = true;
-        }
+        coverage[off] = true;
     }
 
     let mut extra: HashSet<usize> = HashSet::new();
@@ -252,19 +240,15 @@ pub fn fill_padding_gaps(
     // The padding patterns are 32-bit encodings, and the gap would join
     // code_offsets as 32-bit code, so skip the terminators of 16-bit blocks.
     for &off in code_offsets.iter().filter(|o| !bit16_offsets.contains(o)) {
-        if off >= len {
+        let Some(insn) = fw.decode_at(off, bit16_offsets) else {
             continue;
-        }
-        let insn = decode_insn_bits(&fw.content[off..], fw.offset_to_va(off), 32);
-        if insn.is_invalid() || insn.len() == 0 || !is_block_terminator(&insn) {
+        };
+        if !is_block_terminator(&insn) {
             continue;
         }
 
         let gap_start = off + insn.len();
-        if gap_start >= len {
-            continue;
-        }
-        if coverage[gap_start] || extra.contains(&gap_start) {
+        if gap_start >= len || coverage[gap_start] || extra.contains(&gap_start) {
             continue;
         }
 
@@ -317,15 +301,9 @@ pub fn fill_padding_gaps(
         // the tail of an imm32) is part of that instruction up to its end.
         if !nop_offs.is_empty()
             && let Some(&prev) = code_offsets.range(..cur).next_back()
+            && let Some(insn) = fw.decode_at(prev, bit16_offsets)
         {
-            let bits = if bit16_offsets.contains(&prev) {
-                16
-            } else {
-                32
-            };
-            let insn = decode_insn_bits(&fw.content[prev..], fw.offset_to_va(prev), bits);
-            let end = prev + insn.len();
-            nop_offs.retain(|&o| o >= end);
+            nop_offs.retain(|&o| o >= prev + insn.len());
         }
         extra.extend(nop_offs);
     }
@@ -601,20 +579,14 @@ pub fn discover_uncovered_code(
     //   2 = interior byte of an instruction (cursor landed inside → reject)
     let mut coverage = vec![0u8; len];
     for &off in code_offsets.iter() {
-        if off >= len {
-            continue;
-        }
-        let bits = if bit16_offsets.contains(&off) { 16 } else { 32 };
-        let insn = decode_insn_bits(&content[off..], fw.offset_to_va(off), bits);
-        if insn.is_invalid() || insn.len() == 0 {
-            continue;
-        }
-        if coverage[off] == 0 {
-            coverage[off] = 1;
-        }
-        for c in &mut coverage[off + 1..off + insn.len()] {
-            if *c == 0 {
-                *c = 2;
+        if let Some(insn) = fw.decode_at(off, bit16_offsets) {
+            if coverage[off] == 0 {
+                coverage[off] = 1;
+            }
+            for c in &mut coverage[off + 1..off + insn.len()] {
+                if *c == 0 {
+                    *c = 2;
+                }
             }
         }
     }
@@ -657,10 +629,9 @@ pub fn discover_uncovered_code(
                 2 => break false,              // inside an instruction's bytes
                 _ => {}
             }
-            let insn = decode_insn(&content[cur..], fw.offset_to_va(cur));
-            if insn.is_invalid() || insn.len() == 0 {
+            let Some(insn) = fw.decode(cur, 32) else {
                 break false;
-            }
+            };
             // BCD/ASCII adjust instructions, enter, and into never appear in
             // compiled C code; their presence signals garbage data being
             // decoded as code.
@@ -684,9 +655,7 @@ pub fn discover_uncovered_code(
                 // in compiled C either loop within the current run or
                 // merge into already-discovered code.
                 if target < fw.offset_to_va(off) {
-                    let not_known = fw
-                        .va_to_offset(target)
-                        .is_none_or(|t| t >= len || coverage[t] == 0);
+                    let not_known = fw.va_to_offset(target).is_none_or(|t| coverage[t] == 0);
                     if not_known {
                         break false;
                     }
@@ -704,7 +673,7 @@ pub fn discover_uncovered_code(
                         // backward branch into the current candidate run
                         (t_off >= off && t_off < cur)
                         // or already classified as code
-                        || (t_off < len && coverage[t_off] != 0)
+                        || coverage[t_off] != 0
                     });
                 if !target_in_run_or_code {
                     break false;
@@ -780,16 +749,8 @@ pub fn build_insn_map(
     code_offsets: &BTreeSet<usize>,
     bit16_offsets: &BTreeSet<usize>,
 ) -> BTreeMap<usize, usize> {
-    let mut map = BTreeMap::new();
-    for &off in code_offsets {
-        if off >= fw.content.len() {
-            continue;
-        }
-        let bits = if bit16_offsets.contains(&off) { 16 } else { 32 };
-        let insn = decode_insn_bits(&fw.content[off..], fw.offset_to_va(off), bits);
-        if !insn.is_invalid() && insn.len() > 0 {
-            map.insert(off, insn.len());
-        }
-    }
-    map
+    code_offsets
+        .iter()
+        .filter_map(|&off| Some((off, fw.decode_at(off, bit16_offsets)?.len())))
+        .collect()
 }

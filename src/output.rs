@@ -10,7 +10,8 @@ use anyhow::{Context, Result};
 use crate::annotations::Annotations;
 use crate::discover::{build_insn_map, is_emu387_entry, jump_table_base, padding_nop_len};
 use crate::firmware::{
-    Firmware, cstring_len, is_db_text_byte, is_str_byte, read_dwords, read_u32_le, text_run_len,
+    Firmware, bits_for, cstring_len, is_db_text_byte, is_str_byte, read_dwords, read_u32_le,
+    text_run_len,
 };
 use crate::format::{SymbolMap, escape_for_nasm, format_instruction, label_for_va, sanitize_sym};
 use crate::vxworks::{SYM_TYPE_BSS, SmvEntry, Symbol, SymtabEntry};
@@ -39,10 +40,6 @@ pub struct OutputContext<'a> {
     /// and always emit instructions as text rather than raw bytes.
     /// Output is more readable but not bit-identical on reassembly.
     pub loose_encoding: bool,
-}
-
-fn bits_for(off: usize, bit16: &BTreeSet<usize>) -> u32 {
-    if bit16.contains(&off) { 16 } else { 32 }
 }
 
 /// Generate all output files into `out_dir`. `firmware` is the image that
@@ -2131,11 +2128,7 @@ fn build_is_code_bitmap(ctx: &OutputContext) -> Vec<bool> {
         if off >= len {
             continue;
         }
-        let bits = if ctx.bit16_code_offsets.contains(&off) {
-            16
-        } else {
-            32
-        };
+        let bits = bits_for(off, ctx.bit16_code_offsets);
         let insn = decode_insn_bits(&content[off..], ctx.fw.offset_to_va(off), bits);
         if insn.is_invalid() || insn.len() == 0 {
             continue;
