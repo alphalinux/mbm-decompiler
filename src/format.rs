@@ -56,6 +56,15 @@ impl SymbolMap<'_> {
         self.name_for(va).unwrap_or_else(|| format!("{va:#010x}"))
     }
 
+    /// `name_or_hex(va)`, but a bare `0` for a null pointer.
+    pub fn name_or_zero(&self, va: u32) -> String {
+        if va == 0 {
+            "0".to_string()
+        } else {
+            self.name_or_hex(va)
+        }
+    }
+
     pub fn is_known_va(&self, va: u32) -> bool {
         self.is_named_va(va) || self.auto_labels.contains(&va)
     }

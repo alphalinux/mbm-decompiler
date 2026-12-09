@@ -338,7 +338,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     let mut current_bits: u32 = 32;
     // Tracks the raw VxWorks symbol name of the most recently emitted global label.
     // Used to gate VC_ENTRY emission to vc_table_* regions.
-    let mut current_sym_name = String::new();
+    let mut current_sym_name = "";
     let mut current_sym_start_va = 0u32;
     // True only when the current vc_table_* symbol contains a 0xffffffff×4 sentinel row.
     // Prevents uniform-value padding blocks from being misidentified as VC_ENTRY rows.
@@ -354,7 +354,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         if let Some(sym) = ctx.symtab.symbols.get(&va) {
             let raw_name = ctx.annotations.function_name(va, &sym.name);
             let name = sanitize_sym(raw_name);
-            current_sym_name = sym.name.clone();
+            current_sym_name = sym.name.as_str();
             current_sym_start_va = va;
             // Scan the symbol extent for a 0xffffffff×4 sentinel to validate vc_table_* regions.
             current_sym_has_vc_sentinel = if current_sym_name.starts_with("vc_table") {
@@ -552,11 +552,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             let type_arg = format!("{:#010x}", entry.type_flags);
             let validator_arg = sym_map.name_or_hex(entry.validator);
             let setter_arg = sym_map.name_or_hex(entry.setter);
-            let init_arg = if entry.initializer == 0 {
-                "0".to_string()
-            } else {
-                sym_map.name_or_hex(entry.initializer)
-            };
+            let init_arg = sym_map.name_or_zero(entry.initializer);
             writeln!(out, "\tSMV\t{name_ptr_arg}, {getter_arg}, {type_arg}, {validator_arg}, {setter_arg}, {init_arg}").unwrap();
             off += 24;
             continue;
@@ -577,11 +573,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             };
             let name_ptr_arg = sym_map.name_or_hex(entry.name_ptr);
             let value_name = sym_map.name_or_hex(entry.value);
-            let last_arg = if entry.last_word == 0 {
-                "0".to_string()
-            } else {
-                sym_map.name_or_hex(entry.last_word)
-            };
+            let last_arg = sym_map.name_or_zero(entry.last_word);
             writeln!(
                 out,
                 "\tVXSYM\t{name_ptr_arg}, {value_name}, {type_arg}, {last_arg}"
@@ -628,7 +620,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         // names, which an annotation or sanitize_sym may
                         // have changed.
                         let label = |va, raw| sanitize_sym(ctx.annotations.function_name(va, raw));
-                        let this = label(current_sym_start_va, &current_sym_name);
+                        let this = label(current_sym_start_va, current_sym_name);
                         let base = label(base_va, base);
                         Some(if div == 1 {
                             format!("({this} - {base})")
@@ -666,7 +658,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         // like short strings are field values, not embedded string literals.
         let in_struct_table = off.is_multiple_of(4)
             && matches!(
-                current_sym_name.as_str(),
+                current_sym_name,
                 "dumppkt_group_dispatch_tbl" | "dbElementLkup" | "PcoCmdTbl" | "ocp_initialized"
             );
         // A VA with a VxWorks symbol, auto label, or annotation label is
@@ -722,30 +714,13 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         // Only emit inside vc_table_* symbol regions (which the sentinel
         // flag implies) to avoid false positives.
         if current_sym_has_vc_sentinel
-            && off.is_multiple_of(4)
-            && off + 16 <= len
-            && !insn_map.contains_key(&(off + 4))
-            && !insn_map.contains_key(&(off + 8))
-            && !insn_map.contains_key(&(off + 12))
-            && sym_map
-                .first_label_inside(ctx.fw.offset_to_va(off), 16)
-                .is_none()
+            && row_fits(16)
+            && ![4, 8, 12].iter().any(|k| insn_map.contains_key(&(off + k)))
         {
             let d: [u32; 4] = read_dwords(content, off);
             if d.iter().all(|&w| w == 0xffffffff || w < 0x1000) {
-                let args = d.map(|w| {
-                    if w == 0xffffffff {
-                        "-1".to_string()
-                    } else {
-                        w.to_string()
-                    }
-                });
-                writeln!(
-                    out,
-                    "\tVC_ENTRY\t{}, {}, {}, {}",
-                    args[0], args[1], args[2], args[3]
-                )
-                .unwrap();
+                let args = d.map(|w| (w as i32).to_string()).join(", ");
+                writeln!(out, "\tVC_ENTRY\t{args}").unwrap();
                 off += 16;
                 continue;
             }
@@ -1113,17 +1088,18 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             }
         }
 
-        // DIAG_PARAM: 13-dword diag_param_labels row {group, id, name, count, params[0..7], link}.
-        // DIAG_PARAM takes the first count params; trailing param slots must be zero.
+        // diag_param_labels rows: 13 dwords {group, id, name, count,
+        // params[8], link}. DIAG_PARAM takes the first `count` params,
+        // and the rest must be zero. DIAG_PARAM_DEFAULT is the catch-all row:
+        // group, id, count and link zero, and all 8 params the same handler.
         if current_sym_name == "diag_param_labels" && row_fits_named(52) {
             let d: [u32; 13] = read_dwords(content, off);
             let count = d[3] as usize;
-            if d[0] < 0x10000
+            let line = if d[0] < 0x10000
                 && count <= 8
                 && ctx.fw.contains_va(d[2])
                 && (count..8).all(|i| d[4 + i] == 0)
             {
-                emit_inner_label_equs(&mut out, &sym_map, va, 52);
                 // group, id, name, params[0..count], link
                 let mut args = vec![
                     format!("{:#010x}", d[0]),
@@ -1132,26 +1108,23 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 ];
                 args.extend(d[4..4 + count].iter().map(|&p| sym_map.name_or_hex(p)));
                 args.push(sym_map.name_or_hex(d[12]));
-                writeln!(out, "\tDIAG_PARAM\t{}", args.join(", ")).unwrap();
-                off += 52;
-                continue;
-            }
-        }
-
-        // DIAG_PARAM_DEFAULT: catch-all entry: group=id=count=link=0, all 8 param slots identical.
-        if current_sym_name == "diag_param_labels" && row_fits_named(52) {
-            let d: [u32; 13] = read_dwords(content, off);
-            if d[0] == 0
+                Some(format!("DIAG_PARAM\t{}", args.join(", ")))
+            } else if d[0] == 0
                 && d[1] == 0
-                && d[3] == 0
+                && count == 0
                 && d[12] == 0
                 && d[4] != 0
-                && (4..12).all(|i| d[i] == d[4])
+                && d[4..12].iter().all(|&p| p == d[4])
             {
-                emit_inner_label_equs(&mut out, &sym_map, va, 52);
                 let name = sym_map.name_or_hex(d[2]);
                 let handler = sym_map.name_or_hex(d[4]);
-                writeln!(out, "\tDIAG_PARAM_DEFAULT\t{}, {}", name, handler).unwrap();
+                Some(format!("DIAG_PARAM_DEFAULT\t{name}, {handler}"))
+            } else {
+                None
+            };
+            if let Some(line) = line {
+                emit_inner_label_equs(&mut out, &sym_map, va, 52);
+                writeln!(out, "\t{line}").unwrap();
                 off += 52;
                 continue;
             }
@@ -1180,63 +1153,60 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         }
 
         // Alignment NOP patterns in data regions (gap-filling didn't reach these).
+        // NOP1 run: 0x90 × N. Compress to `times N nop` when N > 1.
+        // Skip when the 0x90 is a data byte rather than a padding NOP:
+        // the low byte of a firmware VA pointer, or the start of a
+        // dword the dd emitter accepts.
+        if content[off] == 0x90
+            && !(off.is_multiple_of(4)
+                && off + 4 <= len
+                && ctx.fw.contains_va(read_u32_le(content, off)))
+            && !dword_fits_dd(off, ctx, &sym_map)
         {
-            // NOP1 run: 0x90 × N. Compress to `times N nop` when N > 1.
-            // Skip when the 0x90 is a data byte rather than a padding NOP:
-            // the low byte of a firmware VA pointer, or the start of a
-            // dword the dd emitter accepts.
-            if content[off] == 0x90
-                && !(off.is_multiple_of(4)
-                    && off + 4 <= len
-                    && ctx.fw.contains_va(read_u32_le(content, off)))
-                && !dword_fits_dd(off, ctx, &sym_map)
-            {
-                let z = byte_run_len(ctx, &sym_map, insn_map, off, |_| false);
-                if z == 1 {
-                    writeln!(out, "\tnop").unwrap();
-                } else {
-                    writeln!(out, "\ttimes {z} nop").unwrap();
-                }
-                off += z;
-                continue;
+            let z = byte_run_len(ctx, &sym_map, insn_map, off, |_| false);
+            if z == 1 {
+                writeln!(out, "\tnop").unwrap();
+            } else {
+                writeln!(out, "\ttimes {z} nop").unwrap();
             }
-            // STUB_FUNC: push ebp / mov ebp,esp / mov esp,ebp / pop ebp / ret
-            const STUB_FUNC_BYTES: &[u8] = &[0x55, 0x89, 0xe5, 0x89, 0xec, 0x5d, 0xc3];
-            if off + 7 <= len
-                && content[off..off + 7] == *STUB_FUNC_BYTES
-                && sym_map
-                    .first_label_inside(ctx.fw.offset_to_va(off), 7)
-                    .is_none()
-            {
-                writeln!(out, "\tSTUB_FUNC").unwrap();
-                off += 7;
-                continue;
-            }
+            off += z;
+            continue;
+        }
+        // STUB_FUNC: push ebp / mov ebp,esp / mov esp,ebp / pop ebp / ret
+        const STUB_FUNC_BYTES: &[u8] = &[0x55, 0x89, 0xe5, 0x89, 0xec, 0x5d, 0xc3];
+        if content[off..].starts_with(STUB_FUNC_BYTES)
+            && sym_map
+                .first_label_inside(ctx.fw.offset_to_va(off), 7)
+                .is_none()
+        {
+            writeln!(out, "\tSTUB_FUNC").unwrap();
+            off += 7;
+            continue;
+        }
 
-            // LEA ESI alignment NOPs: emit via NOPn macro. padding_nop_len also
-            // matches 0x90 and jmp-over-NOP runs, which stay as they are.
-            if content[off] == 0x8d {
-                let n = padding_nop_len(&content[off..]);
-                if n > 0
-                    && sym_map
-                        .first_label_inside(ctx.fw.offset_to_va(off), n)
-                        .is_none()
-                {
-                    writeln!(out, "\tNOP{n}").unwrap();
-                    off += n;
-                    continue;
-                }
-            }
-            // jmp-over-NOP: `eb N` followed by N 0x90 bytes.
-            if let Some(total) = nop_jmp_len(&content[off..])
+        // LEA ESI alignment NOPs: emit via NOPn macro. padding_nop_len also
+        // matches 0x90 and jmp-over-NOP runs, which stay as they are.
+        if content[off] == 0x8d {
+            let n = padding_nop_len(&content[off..]);
+            if n > 0
                 && sym_map
-                    .first_label_inside(ctx.fw.offset_to_va(off), total)
+                    .first_label_inside(ctx.fw.offset_to_va(off), n)
                     .is_none()
             {
-                writeln!(out, "\tNOP_JMP {}", total - 2).unwrap();
-                off += total;
+                writeln!(out, "\tNOP{n}").unwrap();
+                off += n;
                 continue;
             }
+        }
+        // jmp-over-NOP: `eb N` followed by N 0x90 bytes.
+        if let Some(total) = nop_jmp_len(&content[off..])
+            && sym_map
+                .first_label_inside(ctx.fw.offset_to_va(off), total)
+                .is_none()
+        {
+            writeln!(out, "\tNOP_JMP {}", total - 2).unwrap();
+            off += total;
+            continue;
         }
 
         // Zero rows terminating a CMD_ENTRY/CMD_GROUP (6 dwords), EMU387_ENTRY
@@ -1290,56 +1260,54 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         // Guard: require at least 2 consecutive matching triplets (lookahead) unless
         // we are already inside a confirmed float run; this prevents false positives on
         // isolated triplet-shaped data.
-        {
-            // Read a candidate (mant_lo, mant_hi, exp_word) triplet at `base`.
-            let read_triplet = |base: usize| -> Option<(u32, u32, u32)> {
-                if !base.is_multiple_of(4) || base + 12 > len {
-                    return None;
-                }
-                if insn_map.contains_key(&(base + 4)) || insn_map.contains_key(&(base + 8)) {
-                    return None;
-                }
-                Some((
-                    read_u32_le(content, base),
-                    read_u32_le(content, base + 4),
-                    read_u32_le(content, base + 8),
-                ))
-            };
-            // Normal triplet: biased-exp in range, integer bit set in mh.
-            // Bits 30:15 of exp_word must be zero; bit 31 is the sign bit;
-            // bits 14:0 are the 15-bit biased exponent (bias 16383).
-            // [0x3c01, 0x43fe] is the f64 normal exponent range (~2.2e-308 to
-            // ~1.8e308), so the value comment is never 0.
-            let is_normal = |(ml, mh, ew): (u32, u32, u32)| -> bool {
-                let biased = ew & 0x7fff;
-                ew & 0x7fff8000 == 0
-                    && (0x3c01..=0x43fe).contains(&biased)
-                    && mh & 0x80000000 != 0
-                    && !ctx.fw.contains_va(mh)
-                    && !ctx.fw.contains_va(ml)
-            };
-            // Zero sentinel: the 0.0 entry between the negative and positive
-            // halves of a Diab table, encoded as (0, 0, 0x00010000). Bit 16 of
-            // exp_word fails the normal guard, so match it exactly. It starts a
-            // run only when a normal triplet follows, not another sentinel.
-            let next_normal = read_triplet(off + 12).is_some_and(is_normal);
-            if let Some(t @ (ml, mh, ew)) = read_triplet(off)
-                && (is_normal(t) || t == (0, 0, 0x0001_0000))
-                && sym_map
-                    .first_label_inside(ctx.fw.offset_to_va(off), 12)
-                    .is_none()
-                && (prev_row == Row::Float || next_normal)
-            {
-                let fval = ext80_to_f64(ew, mh, ml);
-                writeln!(
-                    out,
-                    "\tEXT80\t0x{ml:08x}, 0x{mh:08x}, 0x{ew:08x}\t; ≈ {fval}"
-                )
-                .unwrap();
-                off += 12;
-                last_row = Row::Float;
-                continue;
+        // Read a candidate (mant_lo, mant_hi, exp_word) triplet at `base`.
+        let read_triplet = |base: usize| -> Option<(u32, u32, u32)> {
+            if !base.is_multiple_of(4) || base + 12 > len {
+                return None;
             }
+            if insn_map.contains_key(&(base + 4)) || insn_map.contains_key(&(base + 8)) {
+                return None;
+            }
+            Some((
+                read_u32_le(content, base),
+                read_u32_le(content, base + 4),
+                read_u32_le(content, base + 8),
+            ))
+        };
+        // Normal triplet: biased-exp in range, integer bit set in mh.
+        // Bits 30:15 of exp_word must be zero; bit 31 is the sign bit;
+        // bits 14:0 are the 15-bit biased exponent (bias 16383).
+        // [0x3c01, 0x43fe] is the f64 normal exponent range (~2.2e-308 to
+        // ~1.8e308), so the value comment is never 0.
+        let is_normal = |(ml, mh, ew): (u32, u32, u32)| -> bool {
+            let biased = ew & 0x7fff;
+            ew & 0x7fff8000 == 0
+                && (0x3c01..=0x43fe).contains(&biased)
+                && mh & 0x80000000 != 0
+                && !ctx.fw.contains_va(mh)
+                && !ctx.fw.contains_va(ml)
+        };
+        // Zero sentinel: the 0.0 entry between the negative and positive
+        // halves of a Diab table, encoded as (0, 0, 0x00010000). Bit 16 of
+        // exp_word fails the normal guard, so match it exactly. It starts a
+        // run only when a normal triplet follows, not another sentinel.
+        let next_normal = read_triplet(off + 12).is_some_and(is_normal);
+        if let Some(t @ (ml, mh, ew)) = read_triplet(off)
+            && (is_normal(t) || t == (0, 0, 0x0001_0000))
+            && sym_map
+                .first_label_inside(ctx.fw.offset_to_va(off), 12)
+                .is_none()
+            && (prev_row == Row::Float || next_normal)
+        {
+            let fval = ext80_to_f64(ew, mh, ml);
+            writeln!(
+                out,
+                "\tEXT80\t0x{ml:08x}, 0x{mh:08x}, 0x{ew:08x}\t; ≈ {fval}"
+            )
+            .unwrap();
+            off += 12;
+            last_row = Row::Float;
+            continue;
         }
 
         // Zero-padding run: compress N consecutive 0x00 bytes to `times N db 0x00`.
@@ -1399,47 +1367,30 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             off += 4;
         } else {
             // Batch consecutive single-byte data up to 8 per line.
-            let mut batch = vec![content[off]];
-            let mut k = 1usize;
-            while k < 8 {
-                let next_off = off + k;
-                if next_off >= len {
-                    break;
-                }
-                if insn_map.contains_key(&next_off) {
-                    break;
-                }
+            let stops_batch = |next_off: usize| {
                 let next_va = ctx.fw.offset_to_va(next_off);
-                if sym_map.is_known_va(next_va) || ctx.annotations.comment(next_va).is_some() {
-                    break;
-                }
-                if ctx.symtab.entries.contains_key(&next_off) {
-                    break;
-                }
-                // Don't eat bytes that qualify as a dd word.
-                if next_off.is_multiple_of(4)
-                    && next_off + 4 <= len
-                    && sym_map
-                        .first_label_inside(ctx.fw.offset_to_va(next_off), 4)
-                        .is_none()
-                {
-                    break;
-                }
-                // Don't eat bytes that start a NOP pattern.
-                let nsl = &content[next_off..len.min(next_off + 7)];
-                let nl = padding_nop_len(nsl);
-                if nl > 0
-                    && sym_map
-                        .first_label_inside(ctx.fw.offset_to_va(next_off), nl)
-                        .is_none()
-                {
-                    break;
-                }
-                batch.push(content[next_off]);
-                k += 1;
-            }
-            writeln!(out, "{}", db_line(&batch)).unwrap();
-            off += batch.len();
+                // Don't eat bytes that qualify as a dd word or start a NOP pattern.
+                let nl = padding_nop_len(&content[next_off..len.min(next_off + 7)]);
+                insn_map.contains_key(&next_off)
+                    || sym_map.is_known_va(next_va)
+                    || ctx.annotations.comment(next_va).is_some()
+                    || ctx.symtab.entries.contains_key(&next_off)
+                    || (next_off.is_multiple_of(4)
+                        && next_off + 4 <= len
+                        && sym_map
+                            .first_label_inside(ctx.fw.offset_to_va(next_off), 4)
+                            .is_none())
+                    || (nl > 0
+                        && sym_map
+                            .first_label_inside(ctx.fw.offset_to_va(next_off), nl)
+                            .is_none())
+            };
+            let n = 1
+                + (off + 1..len.min(off + 8))
+                    .take_while(|&next_off| !stops_batch(next_off))
+                    .count();
+            writeln!(out, "{}", db_line(&content[off..off + n])).unwrap();
+            off += n;
         }
     }
 
@@ -1941,11 +1892,7 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) 
     }
 
     // The must-keep set: branch targets that survived all pruning passes above.
-    let must_keep: HashSet<u32> = branch_targets
-        .iter()
-        .copied()
-        .filter(|va| labels.contains(va))
-        .collect();
+    let must_keep: HashSet<u32> = branch_targets.intersection(&labels).copied().collect();
 
     (labels, must_keep)
 }
