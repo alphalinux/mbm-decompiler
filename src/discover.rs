@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Range;
 
-use iced_x86::{Instruction, Mnemonic};
+use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use crate::firmware::{Firmware, cstring_len, is_str_byte, read_dwords, read_u32_le, text_run_len};
 use crate::vxworks::SymbolTable;
@@ -218,7 +218,15 @@ pub fn fill_padding_gaps(
         coverage[off] = true;
     }
 
+    // Added offsets go to `extra` until the end, so the passes see only the
+    // decoded instructions in code_offsets.
     let mut extra: Vec<usize> = Vec::new();
+    let accept = |coverage: &mut [bool], extra: &mut Vec<usize>, offs: Vec<usize>| {
+        for &o in &offs {
+            coverage[o] = true;
+        }
+        extra.extend(offs);
+    };
 
     // Forward pass: scan every code instruction; after block terminators, look
     // for a NOP-only gap up to the next boundary.
@@ -258,10 +266,7 @@ pub fn fill_padding_gaps(
             cur += glen;
         }
         if cur == gap_end {
-            for &o in &gap_offs {
-                coverage[o] = true;
-            }
-            extra.extend(gap_offs);
+            accept(&mut coverage, &mut extra, gap_offs);
         }
     }
 
@@ -272,18 +277,12 @@ pub fn fill_padding_gaps(
     for &gap_end in boundary_offsets.iter() {
         let mut cur = gap_end;
         let mut nop_offs: Vec<usize> = Vec::new();
-        loop {
-            let found = (1..=cur.min(2 + MAX_NOP_JMP_SKIP)).rev().find(|&nlen| {
-                let start = cur - nlen;
-                !coverage[start] && padding_nop_len(&fw.content[start..cur]) == nlen
-            });
-            match found {
-                Some(nlen) => {
-                    cur -= nlen;
-                    push_padding_nop(&mut nop_offs, cur, nlen, &fw.content);
-                }
-                None => break,
-            }
+        while let Some(nlen) = (1..=cur.min(2 + MAX_NOP_JMP_SKIP)).rev().find(|&nlen| {
+            let start = cur - nlen;
+            !coverage[start] && padding_nop_len(&fw.content[start..cur]) == nlen
+        }) {
+            cur -= nlen;
+            push_padding_nop(&mut nop_offs, cur, nlen, &fw.content);
         }
         // A run that begins inside a decoded instruction (e.g. 0x90 bytes in
         // the tail of an imm32) is part of that instruction up to its end.
@@ -293,10 +292,7 @@ pub fn fill_padding_gaps(
         {
             nop_offs.retain(|&o| o >= prev + insn.len());
         }
-        for &o in &nop_offs {
-            coverage[o] = true;
-        }
-        extra.extend(nop_offs);
+        accept(&mut coverage, &mut extra, nop_offs);
     }
 
     code_offsets.extend(extra);
@@ -500,13 +496,8 @@ pub fn discover_uncovered_code(
     let content = &fw.content;
     let len = content.len();
 
-    // Flat byte-indexed coverage array replaces BTree range queries in the inner
-    // loop. O(log n) range lookups were the dominant cost; O(1) array access
-    // eliminates them entirely.
-    //   0 = uncovered
-    //   1 = start of a known instruction  (merge target → accept if count ≥ MIN)
-    //   2 = interior byte of an instruction (cursor landed inside → reject)
-    let mut coverage = vec![0u8; len];
+    // A flat byte map: BTree range queries are too slow in the inner loop.
+    let mut coverage = vec![Cover::None; len];
     for &off in code_offsets.iter() {
         if let Some(insn) = fw.decode_at(off, bit16_offsets) {
             mark_insn(&mut coverage, off, insn.len());
@@ -523,7 +514,9 @@ pub fn discover_uncovered_code(
     let mut off = 0usize;
 
     while off + 4 <= len {
-        if coverage[off] != 0 || bit16_offsets.contains(&off) || short_run_interiors.contains(&off)
+        if coverage[off] != Cover::None
+            || bit16_offsets.contains(&off)
+            || short_run_interiors.contains(&off)
         {
             off += 4;
             continue;
@@ -538,18 +531,17 @@ pub fn discover_uncovered_code(
 
         let entry_va = fw.offset_to_va(off);
         let mut cur = off;
-        let mut count = 0usize;
         let mut run: Vec<(usize, usize)> = Vec::new();
         let mut hit_terminator = false;
 
         let accepted = loop {
-            if cur >= len || count >= MAX_INSNS {
+            if cur >= len || run.len() >= MAX_INSNS {
                 break false;
             }
             match coverage[cur] {
-                1 => break count >= MIN_INSNS, // merge into known code
-                2 => break false,              // inside an instruction's bytes
-                _ => {}
+                Cover::Start => break run.len() >= MIN_INSNS,
+                Cover::Interior => break false,
+                Cover::None => {}
             }
             let Some(insn) = fw.decode(cur, 32) else {
                 break false;
@@ -574,7 +566,9 @@ pub fn discover_uncovered_code(
                 // in compiled C either loop within the current run or
                 // merge into already-discovered code.
                 if target < entry_va {
-                    let not_known = fw.va_to_offset(target).is_none_or(|t| coverage[t] == 0);
+                    let not_known = fw
+                        .va_to_offset(target)
+                        .is_none_or(|t| coverage[t] == Cover::None);
                     if not_known {
                         break false;
                     }
@@ -592,25 +586,25 @@ pub fn discover_uncovered_code(
                         // backward branch into the current candidate run
                         (t_off >= off && t_off < cur)
                         // or already classified as code
-                        || coverage[t_off] != 0
+                        || coverage[t_off] != Cover::None
                     });
                 if !target_in_run_or_code {
                     break false;
                 }
             }
             run.push((cur, insn.len()));
-            count += 1;
             let term = is_block_terminator(&insn);
             cur += insn.len();
             if term {
                 hit_terminator = true;
-                break count >= MIN_INSNS;
+                break run.len() >= MIN_INSNS;
             }
         };
 
         // Reject if any byte in the run is protected or overlaps existing code.
         let overlaps_protected = run.iter().any(|&(start, insn_len)| {
-            (start..start + insn_len).any(|b| protected[b] || (b != start && coverage[b] != 0))
+            (start..start + insn_len)
+                .any(|b| protected[b] || (b != start && coverage[b] != Cover::None))
         });
 
         if accepted && !overlaps_protected {
@@ -631,12 +625,27 @@ pub fn discover_uncovered_code(
     entries
 }
 
-/// Record an instruction in a `discover_uncovered_code` coverage map: 1 at
-/// its first byte and 2 on the rest, keeping any byte already marked.
-fn mark_insn(coverage: &mut [u8], start: usize, len: usize) {
+/// What a byte of the `discover_uncovered_code` coverage map holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cover {
+    None,
+    /// The first byte of a known instruction: a run reaching it merges
+    /// into known code.
+    Start,
+    /// A later byte of an instruction: a run reaching it is misaligned.
+    Interior,
+}
+
+/// Record an instruction in a `discover_uncovered_code` coverage map,
+/// keeping any byte already marked.
+fn mark_insn(coverage: &mut [Cover], start: usize, len: usize) {
     for (i, c) in coverage[start..start + len].iter_mut().enumerate() {
-        if *c == 0 {
-            *c = if i == 0 { 1 } else { 2 };
+        if *c == Cover::None {
+            *c = if i == 0 {
+                Cover::Start
+            } else {
+                Cover::Interior
+            };
         }
     }
 }
@@ -644,7 +653,6 @@ fn mark_insn(coverage: &mut [u8], start: usize, len: usize) {
 /// If operand 0 of `insn` is `[reg*4 + disp32]` with no base register, as in
 /// an indirect jump or call through a table, return disp32: the table base VA.
 pub fn jump_table_base(insn: &Instruction) -> Option<u32> {
-    use iced_x86::{OpKind, Register};
     let disp = insn.memory_displacement64() as u32;
     (insn.op0_kind() == OpKind::Memory
         && insn.memory_base() == Register::None
