@@ -302,9 +302,9 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     out.push_str(PRELUDE);
     // BSS symbols live in RAM (outside firmware image); define as absolute equates
     // so VXSYM entries and data dd references can use their names.
-    let bss_syms = (ctx.symtab.symbols.values())
-        .filter(|s| s.sym_type == SYM_TYPE_BSS)
-        .map(|s| (s.va, s.name.as_str()));
+    let bss_syms = (ctx.symtab.symbols.iter())
+        .filter(|(_, s)| s.sym_type == SYM_TYPE_BSS)
+        .map(|(&va, s)| (va, s.name.as_str()));
     emit_equ_block(
         &mut out,
         "BSS symbols (RAM addresses, outside firmware image)",
