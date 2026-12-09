@@ -267,6 +267,17 @@ fn emit_equ_block(out: &mut String, heading: &str, syms: Vec<(u32, &str)>) {
     writeln!(out).unwrap();
 }
 
+/// A data row that the row after it depends on, in build_asm_string.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Other,
+    Cmd,
+    Diag,
+    Emu387,
+    Fru,
+    Float,
+}
+
 pub fn build_asm_string(ctx: &OutputContext) -> String {
     let mut out = String::with_capacity(64 * 1024 * 1024);
 
@@ -326,13 +337,10 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     // True only when the current vc_table_* symbol contains a 0xffffffff×4 sentinel row.
     // Prevents uniform-value padding blocks from being misidentified as VC_ENTRY rows.
     let mut current_sym_has_vc_sentinel = false;
-    // True when the previous data emission was a float triplet, which allows the last
-    // triplet in a run to be annotated without requiring a lookahead.
-    let mut in_float_run = false;
-    let mut last_was_cmd_row = false;
-    let mut last_was_diag_entry = false;
-    let mut last_was_emu387_entry = false;
-    let mut last_was_fru_entry = false;
+    // The kind of the row just before, if it was data, for the rows that the
+    // next one depends on: a table's terminator, or the last triplet of a
+    // float run, which is recognized without a lookahead.
+    let mut last_row = Row::Other;
 
     while off < len {
         let va = ctx.fw.offset_to_va(off);
@@ -402,6 +410,8 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         emit_label(&mut out, ctx, &sym_map, va);
 
         if let Some(&insn_len) = insn_map.get(&off) {
+            last_was_code = true;
+            last_row = Row::Other;
             let bits = bits_for(off, ctx.bit16_code_offsets);
             if bits != current_bits {
                 writeln!(out, "\nBITS {bits}").unwrap();
@@ -417,7 +427,6 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 if slice[0] == 0x8d && padding_nop_len(slice) == insn_len {
                     writeln!(out, "\tNOP{insn_len}").unwrap();
                     off += insn_len;
-                    last_was_code = true;
                     continue;
                 }
                 // NOP_JMP: `jmp short +N` where all N bytes after the jump
@@ -434,7 +443,6 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     {
                         writeln!(out, "\tNOP_JMP {}", total - 2).unwrap();
                         off += total;
-                        last_was_code = true;
                         continue;
                     }
                 }
@@ -478,7 +486,6 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     emit_raw_with_syms(slice, &insn, &sym_map, &cmt, &mut out);
                 }
                 off += insn_len;
-                last_was_code = true;
                 continue;
             }
             // Label inside instruction: emit ALL insn_len bytes as db, injecting
@@ -498,20 +505,15 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 writeln!(out, "{}", db_line(&content[off + k..=off + k])).unwrap();
             }
             off += insn_len;
-            last_was_code = true;
             continue;
         } else {
             if last_was_code && !ctx.symtab.symbols.contains_key(&va) {
                 writeln!(out, "; data").unwrap();
             }
             last_was_code = false;
-            // Capture then reset float-run state. Reset here so stale `true`
-            // cannot persist across an intervening code section or across
-            // NOP/zero/VC_ENTRY `continue` paths. The captured value
-            // is passed to the triplet check so consecutive triplets are still
-            // recognized as a run.
-            let prev_in_float_run = in_float_run;
-            in_float_run = false;
+            // Capture then reset the last row, so that it describes only the
+            // row immediately before this one.
+            let prev_row = std::mem::replace(&mut last_row, Row::Other);
 
             // SMV entry: 24-byte software management variable record.
             if let Some(entry) = ctx.symtab.smv_entries.get(&off)
@@ -745,7 +747,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     d[1], d[2], d[3]
                 )
                 .unwrap();
-                last_was_emu387_entry = true;
+                last_row = Row::Emu387;
                 off += 16;
                 continue;
             }
@@ -825,7 +827,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         d[5]
                     )
                     .unwrap();
-                    last_was_cmd_row = true;
+                    last_row = Row::Cmd;
                     off += 24;
                     continue;
                 }
@@ -853,7 +855,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         d[5]
                     )
                     .unwrap();
-                    last_was_cmd_row = true;
+                    last_row = Row::Cmd;
                     off += 24;
                     continue;
                 }
@@ -881,7 +883,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
             // FRU_SENTINEL: {0, code} terminator after the last FRU_ENTRY, with
             // 0 < code < 0x10000.
-            if last_was_fru_entry
+            if prev_row == Row::Fru
                 && current_sym_name.starts_with("FRUS_")
                 && off.is_multiple_of(4)
                 && off + 8 <= len
@@ -891,7 +893,6 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 let d1 = read_u32_le(content, off + 4);
                 if d0 == 0 && d1 > 0 && d1 < 0x10000 {
                     writeln!(out, "\tFRU_SENTINEL\t{d1:#010x}").unwrap();
-                    last_was_fru_entry = false;
                     off += 8;
                     continue;
                 }
@@ -909,7 +910,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 if ctx.fw.contains_va(d0) && d1 < 0x10000 {
                     let d0_name = sym_map.name_or_hex(d0);
                     writeln!(out, "\tFRU_ENTRY\t{d0_name}, {d1:#010x}").unwrap();
-                    last_was_fru_entry = true;
+                    last_row = Row::Fru;
                     off += 8;
                     continue;
                 }
@@ -1024,7 +1025,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         d[0], d[1], func, d[3], d[4]
                     )
                     .unwrap();
-                    last_was_diag_entry = true;
+                    last_row = Row::Diag;
                     off += 20;
                     continue;
                 }
@@ -1275,46 +1276,23 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 }
             }
 
-            // CMD_SENTINEL: 6 zero dwords terminating a CMD_ENTRY table.
-            if last_was_cmd_row {
-                last_was_cmd_row = false;
-                if off.is_multiple_of(4)
-                    && off + 24 <= len
-                    && content[off..off + 24].iter().all(|&b| b == 0)
-                    && !has_label_inside(off, 24, ctx, &sym_map)
-                {
-                    writeln!(out, "\tCMD_SENTINEL").unwrap();
-                    off += 24;
-                    continue;
-                }
-            }
-
-            // EMU387_SENTINEL: 4 zero dwords terminating the emu387 dispatch table.
-            if last_was_emu387_entry {
-                last_was_emu387_entry = false;
-                if off.is_multiple_of(4)
-                    && off + 16 <= len
-                    && content[off..off + 16].iter().all(|&b| b == 0)
-                    && !has_label_inside(off, 16, ctx, &sym_map)
-                {
-                    writeln!(out, "\tEMU387_SENTINEL").unwrap();
-                    off += 16;
-                    continue;
-                }
-            }
-
-            // DIAG_SENTINEL: 5 zero dwords terminating a DIAG_ENTRY table.
-            if last_was_diag_entry {
-                last_was_diag_entry = false;
-                if off.is_multiple_of(4)
-                    && off + 20 <= len
-                    && content[off..off + 20].iter().all(|&b| b == 0)
-                    && !has_label_inside(off, 20, ctx, &sym_map)
-                {
-                    writeln!(out, "\tDIAG_SENTINEL").unwrap();
-                    off += 20;
-                    continue;
-                }
+            // Zero rows terminating a CMD_ENTRY/CMD_GROUP (6 dwords), EMU387_ENTRY
+            // (4 dwords) or DIAG_ENTRY (5 dwords) table.
+            let sentinel = match prev_row {
+                Row::Cmd => Some(("CMD_SENTINEL", 24)),
+                Row::Emu387 => Some(("EMU387_SENTINEL", 16)),
+                Row::Diag => Some(("DIAG_SENTINEL", 20)),
+                _ => None,
+            };
+            if let Some((name, size)) = sentinel
+                && off.is_multiple_of(4)
+                && off + size <= len
+                && content[off..off + size].iter().all(|&b| b == 0)
+                && !has_label_inside(off, size, ctx, &sym_map)
+            {
+                writeln!(out, "\t{name}").unwrap();
+                off += size;
+                continue;
             }
 
             // FPU float constants: addresses referenced by `fld qword` or `fld dword`
@@ -1383,7 +1361,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 if let Some(t @ (ml, mh, ew)) = read_triplet(off)
                     && (is_normal(t) || t == (0, 0, 0x0001_0000))
                     && !has_label_inside(off, 12, ctx, &sym_map)
-                    && (prev_in_float_run || next_normal)
+                    && (prev_row == Row::Float || next_normal)
                 {
                     let fval = ext80_to_f64(ew, mh, ml);
                     writeln!(
@@ -1392,7 +1370,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     )
                     .unwrap();
                     off += 12;
-                    in_float_run = true;
+                    last_row = Row::Float;
                     continue;
                 }
             }
