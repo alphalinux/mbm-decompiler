@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Output generation: firmware.nasm, firmware.lds, Makefile.
 
+use iced_x86::Instruction;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::ops::Bound;
@@ -211,7 +212,7 @@ fn emit_raw_with_syms(
     });
 
     // The comment goes on the first line.
-    let mut comment = (!comment.is_empty()).then(|| format!("  ; {comment}"));
+    let mut comment = Some(format!("  ; {comment}"));
     let mut line = |text: String| {
         writeln!(out, "\t{text}{}", comment.take().unwrap_or_default()).unwrap();
     };
@@ -1202,8 +1203,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         fpu_f64,
         fpu_f32,
     };
-    let content = &ctx.fw.content;
-    let len = content.len();
+    let len = ctx.fw.content.len();
     let mut off = 0usize;
     let mut last_was_code = false;
     let mut current_bits: u32 = 32;
@@ -1238,7 +1238,6 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         emit_label(&mut out, ctx, &sym_map, va);
 
         if let Some(&insn) = ctx.code.insns.get(&off) {
-            let insn_len = insn.len();
             last_was_code = true;
             last_row = Row::Other;
             let bits = insn_bits(&insn);
@@ -1246,92 +1245,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 writeln!(out, "\nBITS {bits}").unwrap();
                 current_bits = bits;
             }
-            // Code: disassemble and emit, unless a label falls inside the instruction's
-            // bytes; that would make the label unreachable.
-            if sym_map
-                .first_label_inside(ctx.fw.offset_to_va(off), insn_len)
-                .is_none()
-            {
-                let slice = &content[off..off + insn_len];
-                if lea_nop_len(slice) == Some(insn_len) {
-                    writeln!(out, "\tNOP{insn_len}").unwrap();
-                    off += insn_len;
-                    continue;
-                }
-                // NOP_JMP: `jmp short +N` where all N bytes after the jump
-                // are 0x90 NOPs that gap-filling made code.
-                // Dead labels (from discover_uncovered_code with no inbound ref)
-                // inside the span are allowed; they are absorbed by the macro.
-                if let Some(total) = nop_jmp_len(&content[off..]) {
-                    let has_live_label_inside = (1..total).any(|k| {
-                        let va = va + k as u32;
-                        sym_map.is_known_va(va) && !ctx.dead_entries.contains(&va)
-                    });
-                    if !has_live_label_inside
-                        && (off + 2..off + total).all(|o| ctx.code.insns.contains_key(&o))
-                    {
-                        writeln!(out, "\tNOP_JMP {}", total - 2).unwrap();
-                        off += total;
-                        continue;
-                    }
-                }
-                let formatted =
-                    format_instruction(&insn, &sym_map, slice, bits, ctx.loose_encoding);
-                let raw_hex: String = slice
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                // Name a known EV7 CSR offset immediate after the bytes,
-                // where tools/check_classification.py stops reading hex.
-                let raw_hex = match crate::csr::csr_immediate_name(&insn) {
-                    Some(name) => format!("{raw_hex}  {name}"),
-                    None => raw_hex,
-                };
-                // If a branch/call target has no label, NASM emits an
-                // R_386_PC8/PC32 relocation against the NULL symbol, which
-                // the linker cannot resolve. Force raw bytes in that case.
-                let force_raw = !ctx.loose_encoding
-                    && is_branch(&insn)
-                    && get_branch_target(&insn).is_some_and(|t| sym_map.name_for(t).is_none());
-                if ctx.loose_encoding || (!force_raw && nasm_re_encodes_identically(&insn, slice)) {
-                    // Align the hex comment at tab-stop column 56.
-                    // Compute visual column by simulating 8-stop tab expansion.
-                    let vis: usize = formatted.chars().fold(0, |col, c| {
-                        if c == '\t' {
-                            ((col / 8) + 1) * 8
-                        } else {
-                            col + 1
-                        }
-                    });
-                    let tabs = 7usize.saturating_sub(vis / 8).max(1);
-                    writeln!(out, "{formatted}{}\t; {raw_hex}", "\t".repeat(tabs - 1)).unwrap();
-                } else {
-                    // NASM would re-encode differently (shorter, prefix-swap,
-                    // opcode alias, etc.). Emit original bytes verbatim.
-                    let cmt = format!("{}  [{}]", formatted.trim(), raw_hex);
-                    emit_raw_with_syms(slice, &insn, &sym_map, &cmt, &mut out);
-                }
-                off += insn_len;
-                continue;
-            }
-            // Label inside instruction: emit ALL insn_len bytes as db, injecting
-            // intermediate labels at the exact byte positions. This guarantees the
-            // outer instruction contributes exactly insn_len bytes; if we fell back
-            // to the byte-at-a-time loop the inner BFS instruction might extend past
-            // the outer boundary, consuming bytes from the next instruction.
-            for k in 0..insn_len {
-                // The label at k=0 was already emitted by the top-of-loop block.
-                if k > 0 {
-                    let inner_va = va + k as u32;
-                    if ctx.symtab.symbols.contains_key(&inner_va) {
-                        writeln!(out).unwrap();
-                    }
-                    emit_label(&mut out, ctx, &sym_map, inner_va);
-                }
-                writeln!(out, "\t{}", db_line(&content[off + k..=off + k])).unwrap();
-            }
-            off += insn_len;
+            off += emit_insn(&mut out, ctx, &sym_map, off, &insn);
             continue;
         }
         if last_was_code && !ctx.symtab.symbols.contains_key(&va) {
@@ -1533,6 +1447,99 @@ fn ext80_to_f64(exp_word: u32, mant_hi: u32, mant_lo: u32) -> f64 {
     let frac = (mantissa as f64) * (2.0f64).powi(-63);
     let val = frac * (2.0f64).powi(biased_exp - 16383);
     if sign == 1 { -val } else { val }
+}
+
+/// Emit the instruction `insn` at content offset `off`, whose label is
+/// already out, and return the bytes it covered: the instruction, or a
+/// whole jmp-over-NOP. An instruction with a label inside it is written
+/// as db bytes with the labels between them.
+fn emit_insn(
+    out: &mut String,
+    ctx: &OutputContext,
+    sym_map: &SymbolMap,
+    off: usize,
+    insn: &Instruction,
+) -> usize {
+    let content = &ctx.fw.content;
+    let insns = &ctx.code.insns;
+    let va = ctx.fw.offset_to_va(off);
+    let insn_len = insn.len();
+    // A label inside the instruction: emit its bytes as `db` with the labels
+    // between them, so the row covers exactly `insn_len` bytes.
+    if sym_map
+        .first_label_inside(ctx.fw.offset_to_va(off), insn_len)
+        .is_some()
+    {
+        for k in 0..insn_len {
+            // The label at k=0 was already emitted by the top-of-loop block.
+            if k > 0 {
+                let inner_va = va + k as u32;
+                if ctx.symtab.symbols.contains_key(&inner_va) {
+                    writeln!(out).unwrap();
+                }
+                emit_label(out, ctx, sym_map, inner_va);
+            }
+            writeln!(out, "\t{}", db_line(&content[off + k..=off + k])).unwrap();
+        }
+        return insn_len;
+    }
+    let slice = &content[off..off + insn_len];
+    if lea_nop_len(slice) == Some(insn_len) {
+        writeln!(out, "\tNOP{insn_len}").unwrap();
+        return insn_len;
+    }
+    // NOP_JMP: `jmp short +N` where all N bytes after the jump
+    // are 0x90 NOPs that gap-filling made code.
+    // Dead labels (from discover_uncovered_code with no inbound ref)
+    // inside the span are allowed; they are absorbed by the macro.
+    if let Some(total) = nop_jmp_len(&content[off..]) {
+        let has_live_label_inside = (1..total).any(|k| {
+            let va = va + k as u32;
+            sym_map.is_known_va(va) && !ctx.dead_entries.contains(&va)
+        });
+        if !has_live_label_inside && (off + 2..off + total).all(|o| insns.contains_key(&o)) {
+            writeln!(out, "\tNOP_JMP {}", total - 2).unwrap();
+            return total;
+        }
+    }
+    let bits = insn_bits(insn);
+    let formatted = format_instruction(insn, sym_map, slice, bits, ctx.loose_encoding);
+    let raw_hex: String = slice
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Name a known EV7 CSR offset immediate after the bytes,
+    // where tools/check_classification.py stops reading hex.
+    let raw_hex = match crate::csr::csr_immediate_name(insn) {
+        Some(name) => format!("{raw_hex}  {name}"),
+        None => raw_hex,
+    };
+    // If a branch/call target has no label, NASM emits an
+    // R_386_PC8/PC32 relocation against the NULL symbol, which
+    // the linker cannot resolve. Force raw bytes in that case.
+    let force_raw = !ctx.loose_encoding
+        && is_branch(insn)
+        && get_branch_target(insn).is_some_and(|t| sym_map.name_for(t).is_none());
+    if ctx.loose_encoding || (!force_raw && nasm_re_encodes_identically(insn, slice)) {
+        // Align the hex comment at tab-stop column 56.
+        // Compute visual column by simulating 8-stop tab expansion.
+        let vis: usize = formatted.chars().fold(0, |col, c| {
+            if c == '\t' {
+                ((col / 8) + 1) * 8
+            } else {
+                col + 1
+            }
+        });
+        let tabs = 7usize.saturating_sub(vis / 8).max(1);
+        writeln!(out, "{formatted}{}\t; {raw_hex}", "\t".repeat(tabs - 1)).unwrap();
+    } else {
+        // NASM would re-encode differently (shorter form, prefix order,
+        // opcode alias), or the branch target has no label.
+        let cmt = format!("{}  [{}]", formatted.trim(), raw_hex);
+        emit_raw_with_syms(slice, insn, sym_map, &cmt, out);
+    }
+    insn_len
 }
 
 /// Length of the LEA ESI alignment NOP at the start of `bytes`, which is
