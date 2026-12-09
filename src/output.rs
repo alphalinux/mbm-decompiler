@@ -42,6 +42,15 @@ pub struct OutputContext<'a> {
     pub loose_encoding: bool,
 }
 
+impl OutputContext<'_> {
+    /// Each code offset with its decoded instruction, in offset order.
+    fn code_insns(&self) -> impl Iterator<Item = (usize, iced_x86::Instruction)> + '_ {
+        self.code_offsets
+            .iter()
+            .filter_map(|&off| Some((off, self.fw.decode_at(off, self.bit16_code_offsets)?)))
+    }
+}
+
 /// Generate all output files into `out_dir`. `firmware` is the image that
 /// was decompiled, the default for `make check` to compare against.
 pub fn generate_output(
@@ -516,7 +525,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
     // Build the instruction-length map for code offsets.
     let insn_map = build_insn_map(ctx.fw, ctx.code_offsets, ctx.bit16_code_offsets);
-    let (fpu_f64_addrs, fpu_f32_addrs) = collect_fpu_float_targets(&insn_map, ctx);
+    let (fpu_f64_addrs, fpu_f32_addrs) = collect_fpu_float_targets(ctx);
 
     let content = &ctx.fw.content;
     let len = content.len();
@@ -1875,7 +1884,6 @@ pub fn referenced_auto_labels(asm: &str) -> HashSet<u32> {
 /// misaligned tables) are code targets that `must_keep` retains.
 pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     let content = &ctx.fw.content;
-    let insn_map = build_insn_map(ctx.fw, ctx.code_offsets, ctx.bit16_code_offsets);
     let is_code = build_is_code_bitmap(ctx);
     let auto = ctx.auto_labels;
     let mut refs: HashSet<u32> = HashSet::new();
@@ -1885,16 +1893,7 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     let is_suppressed = |va| is_interior_target(ctx, &is_code, va);
 
     // Code instructions: branch targets, VA immediates, absolute mem-refs.
-    for (&off, &ilen) in &insn_map {
-        if off + ilen > content.len() {
-            continue;
-        }
-        let va = ctx.fw.offset_to_va(off);
-        let bits = bits_for(off, ctx.bit16_code_offsets);
-        let insn = decode_insn_bits(&content[off..off + ilen], va, bits);
-        if insn.is_invalid() {
-            continue;
-        }
+    for (_, insn) in ctx.code_insns() {
         if let Some(t) = get_branch_target(&insn)
             && auto.contains(&t)
             && !is_suppressed(t)
@@ -1917,15 +1916,13 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     }
 
     // Data words: every 4-byte-aligned offset that does not start an instruction.
-    let mut off = 0usize;
-    while off + 4 <= content.len() {
-        if !insn_map.contains_key(&off) {
+    for off in (0..content.len().saturating_sub(3)).step_by(4) {
+        if !ctx.code_offsets.contains(&off) {
             let word = read_u32_le(content, off);
             if auto.contains(&word) {
                 refs.insert(word);
             }
         }
-        off += 4;
     }
 
     refs
@@ -1970,23 +1967,10 @@ fn emit_byte(b: u8, out: &mut String) {
 /// Scan code instructions and return two sets of firmware VAs:
 /// - f64_addrs: targets of `fld qword [abs]` (IEEE 754 double, 8 bytes)
 /// - f32_addrs: targets of `fld dword [abs]` (IEEE 754 single, 4 bytes)
-fn collect_fpu_float_targets(
-    insn_map: &BTreeMap<usize, usize>,
-    ctx: &OutputContext,
-) -> (HashSet<u32>, HashSet<u32>) {
-    let content = &ctx.fw.content;
+fn collect_fpu_float_targets(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) {
     let mut f64_addrs = HashSet::new();
     let mut f32_addrs = HashSet::new();
-    for (&off, &ilen) in insn_map {
-        if off + ilen > content.len() {
-            continue;
-        }
-        let va = ctx.fw.offset_to_va(off);
-        let bits = bits_for(off, ctx.bit16_code_offsets);
-        let insn = decode_insn_bits(&content[off..off + ilen], va, bits);
-        if insn.is_invalid() {
-            continue;
-        }
+    for (_, insn) in ctx.code_insns() {
         if insn.mnemonic() != iced_x86::Mnemonic::Fld {
             continue;
         }
@@ -2097,23 +2081,14 @@ fn has_label_inside(off: usize, len: usize, ctx: &OutputContext, sym_map: &Symbo
 /// instruction into `db` bytes. Computed by greedy left-to-right tiling, which
 /// matches the emitter's own walk within a code run.
 pub fn shadowed_code_starts(ctx: &OutputContext) -> HashSet<usize> {
-    let len = ctx.fw.content.len();
     let mut shadow = HashSet::new();
     let mut end = 0usize;
-    for &off in ctx.code_offsets {
-        if off >= len {
-            continue;
-        }
+    for (off, insn) in ctx.code_insns() {
         if off < end {
             shadow.insert(off);
-            continue;
+        } else {
+            end = off + insn.len();
         }
-        let bits = bits_for(off, ctx.bit16_code_offsets);
-        let insn = decode_insn_bits(&ctx.fw.content[off..], ctx.fw.offset_to_va(off), bits);
-        if insn.is_invalid() || insn.len() == 0 {
-            continue;
-        }
-        end = off + insn.len();
     }
     shadow
 }
@@ -2121,18 +2096,8 @@ pub fn shadowed_code_starts(ctx: &OutputContext) -> HashSet<usize> {
 /// Build a byte-indexed bitmap: `true` for every byte belonging to any
 /// instruction (start or interior) in `ctx.code_offsets`.
 fn build_is_code_bitmap(ctx: &OutputContext) -> Vec<bool> {
-    let content = &ctx.fw.content;
-    let len = content.len();
-    let mut is_code = vec![false; len];
-    for &off in ctx.code_offsets {
-        if off >= len {
-            continue;
-        }
-        let bits = bits_for(off, ctx.bit16_code_offsets);
-        let insn = decode_insn_bits(&content[off..], ctx.fw.offset_to_va(off), bits);
-        if insn.is_invalid() || insn.len() == 0 {
-            continue;
-        }
+    let mut is_code = vec![false; ctx.fw.content.len()];
+    for (off, insn) in ctx.code_insns() {
         is_code[off..off + insn.len()].fill(true);
     }
     is_code
@@ -2192,8 +2157,10 @@ fn target_is_insn_interior(
             // (the loop will break when it reaches the instruction's start byte).
             continue;
         }
-        let insn = decode_insn_bits(&content[start..], fw.offset_to_va(start), 32);
-        if !insn.is_invalid() && insn.len() > lookback {
+        if fw
+            .decode(start, 32)
+            .is_some_and(|insn| insn.len() > lookback)
+        {
             // Require the byte immediately before the candidate instruction start
             // to itself be inside a recognized instruction. This confirms we are
             // right after real code and not in the middle of arbitrary data bytes
@@ -2218,19 +2185,10 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
     let is_fw_va = |v| ctx.fw.contains_va(v);
     let mut targets = HashSet::new();
 
-    for &off in ctx.code_offsets {
-        if off >= ctx.fw.content.len() {
-            continue;
-        }
+    for (off, insn) in ctx.code_insns() {
         // Skip overlapping/shadowed starts: the emitter never emits them, so
         // their branch/immediate operands must not create labels.
         if shadowed.contains(&off) {
-            continue;
-        }
-        let va = ctx.fw.offset_to_va(off);
-        let bits = bits_for(off, ctx.bit16_code_offsets);
-        let insn = decode_insn_bits(&ctx.fw.content[off..], va, bits);
-        if insn.is_invalid() {
             continue;
         }
 
@@ -2454,20 +2412,15 @@ pub fn insn_interior_labels(ctx: &OutputContext) -> HashSet<u32> {
 /// Used to emit `; xref:` cross-reference comments at function labels.
 fn collect_callers(ctx: &OutputContext) -> HashMap<u32, Vec<u32>> {
     let mut callers: HashMap<u32, Vec<u32>> = HashMap::new();
-    for &off in ctx.code_offsets {
-        if off >= ctx.fw.content.len() {
-            continue;
-        }
-        let va = ctx.fw.offset_to_va(off);
-        let bits = bits_for(off, ctx.bit16_code_offsets);
-        let insn = decode_insn_bits(&ctx.fw.content[off..], va, bits);
-        if insn.is_invalid() || !is_call(&insn) {
-            continue;
-        }
-        if let Some(target) = get_branch_target(&insn)
+    for (off, insn) in ctx.code_insns() {
+        if is_call(&insn)
+            && let Some(target) = get_branch_target(&insn)
             && ctx.fw.contains_va(target)
         {
-            callers.entry(target).or_default().push(va);
+            callers
+                .entry(target)
+                .or_default()
+                .push(ctx.fw.offset_to_va(off));
         }
     }
     // code_offsets is ordered, so each caller list is already ascending.
