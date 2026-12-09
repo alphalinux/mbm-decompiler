@@ -972,14 +972,10 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     if let Some(name) = padded_name(name_field, |b| (0x20..=0x7e).contains(&b)) {
                         let base_va = ctx.fw.offset_to_va(off);
                         emit_inner_label_equs(&mut out, &sym_map, base_va, 64);
-                        let dwords: Vec<u32> =
-                            (1..12).map(|i| read_u32_le(content, off + i * 4)).collect();
+                        let dwords: [u32; 11] = read_dwords(content, off + 4);
+                        let args = dwords.map(|d| format!("{d:#010x}")).join(", ");
                         let name = escape_for_nasm(name);
-                        write!(out, "\tLM80_ENTRY\t").unwrap();
-                        for d in &dwords {
-                            write!(out, "{d:#010x}, ").unwrap();
-                        }
-                        writeln!(out, "{name}").unwrap();
+                        writeln!(out, "\tLM80_ENTRY\t{args}, {name}").unwrap();
                         off += 64;
                         continue;
                     }
@@ -1171,29 +1167,15 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 {
                     let base_va = ctx.fw.offset_to_va(off);
                     emit_inner_label_equs(&mut out, &sym_map, base_va, 52);
-                    let name = sym_map.name_or_hex(d[2]);
-                    let link = sym_map.name_or_hex(d[12]);
-                    if count == 0 {
-                        writeln!(
-                            out,
-                            "\tDIAG_PARAM\t{:#010x}, {:#010x}, {}, {}",
-                            d[0], d[1], name, link
-                        )
-                        .unwrap();
-                    } else {
-                        let params: Vec<String> =
-                            (0..count).map(|i| sym_map.name_or_hex(d[4 + i])).collect();
-                        writeln!(
-                            out,
-                            "\tDIAG_PARAM\t{:#010x}, {:#010x}, {}, {}, {}",
-                            d[0],
-                            d[1],
-                            name,
-                            params.join(", "),
-                            link
-                        )
-                        .unwrap();
-                    }
+                    // group, id, name, params[0..count], link
+                    let mut args = vec![
+                        format!("{:#010x}", d[0]),
+                        format!("{:#010x}", d[1]),
+                        sym_map.name_or_hex(d[2]),
+                    ];
+                    args.extend(d[4..4 + count].iter().map(|&p| sym_map.name_or_hex(p)));
+                    args.push(sym_map.name_or_hex(d[12]));
+                    writeln!(out, "\tDIAG_PARAM\t{}", args.join(", ")).unwrap();
                     off += 52;
                     continue;
                 }
