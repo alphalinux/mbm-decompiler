@@ -249,3 +249,23 @@ VXSYM_BSS	equ 0x00090000
 %macro OCP_ENTRY 2
 	dd	%1, 0, %2
 %endmacro
+
+; ELAN_REG: hwElanRegs/hwElanRegs2 row {mmcr_addr, width, value}: an
+; AMD Elan SC520 MMCR register, its access width in bytes (1, 2 or 4)
+; and the value written to it. ELAN_REG_END: the all-zero terminator.
+%macro ELAN_REG 3
+	dd	%1, %2, %3
+%endmacro
+%macro ELAN_REG_END 0
+	times 3 dd 0
+%endmacro
+
+; PHYS_MEM_DESC: VxWorks PHYS_MEM_DESC {virtualAddr, physicalAddr, len,
+; initialStateMask, initialState}, one row of sysPhysMemDesc.
+; PHYS_MEM_DESC_DUMMY: an unused slot, all fields -1.
+%macro PHYS_MEM_DESC 5
+	dd	%1, %2, %3, %4, %5
+%endmacro
+%macro PHYS_MEM_DESC_DUMMY 0
+	times 5 dd 0xffffffff
+%endmacro

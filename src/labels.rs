@@ -230,6 +230,10 @@ fn is_insn_interior_va(ctx: &OutputContext, va: u32) -> bool {
         .is_some_and(|t_off| target_is_insn_interior(ctx, t_off))
 }
 
+/// Data symbols that hold no firmware pointers. sysPhysMemDesc maps
+/// physical memory, and its addresses can fall inside the image's VA range.
+const NON_POINTER_SYMBOLS: &[&str] = &["sysPhysMemDesc"];
+
 /// Walk all data (non-code) 4-byte-aligned offsets; for each word that is a
 /// firmware VA not already in `sym_map`, insert it into `targets`. Covers
 /// function-pointer tables, vtable entries, and other data-embedded code refs.
@@ -244,9 +248,21 @@ fn collect_data_pointer_targets(
     // Skip any window touching an instruction byte: a window that starts
     // inside a multi-byte instruction would read its encoding as a pointer.
     let is_code = &ctx.code.is_code;
+    // Symbols whose dwords are never firmware VAs, as content offsets.
+    let non_pointer: Vec<std::ops::Range<usize>> = NON_POINTER_SYMBOLS
+        .iter()
+        .filter_map(|name| {
+            let (start, end) = ctx.symtab.extent(name)?;
+            Some(ctx.fw.va_to_offset(start)?..ctx.fw.va_to_offset(end).unwrap_or(len))
+        })
+        .collect();
 
     let mut off = 0;
     while off + 4 <= len {
+        if non_pointer.iter().any(|r| r.contains(&off)) {
+            off += 4;
+            continue;
+        }
         if !(off..off + 4).any(|b| is_code[b]) {
             let word = read_u32_le(content, off);
             if ctx.fw.contains_va(word) {

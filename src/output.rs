@@ -450,6 +450,7 @@ impl RowSite<'_> {
     /// or else a `dd` or `db`.
     fn row(&self) -> DataRow {
         self.symtab_row()
+            .or_else(|| self.struct_row())
             .or_else(|| self.name_string())
             .or_else(|| self.size_expr())
             .or_else(|| self.c_string())
@@ -461,6 +462,59 @@ impl RowSite<'_> {
             .or_else(|| self.ext80())
             .or_else(|| self.zero_run())
             .unwrap_or_else(|| self.dd_or_db())
+    }
+
+    /// A row of a C struct array that the symbol `sym.name` names, ahead of
+    /// the string and table recognizers, which would split it.
+    fn struct_row(&self) -> Option<DataRow> {
+        match self.sym.name {
+            "hwElanRegs" | "hwElanRegs2" => self.elan_reg(),
+            "sysPhysMemDesc" => self.phys_mem_desc(),
+            "sysCpu" if self.va == self.sym.va && self.fits(4) => {
+                let [cpu]: [u32; 1] = self.dwords();
+                Some(DataRow::new(4, format!("dd\t{cpu:#010x}")))
+            }
+            _ => None,
+        }
+    }
+
+    /// ELAN_REG: 3-dword row of the hwElanRegs MMCR init tables {mmcr_addr,
+    /// width, value}, with a width of 1, 2 or 4 bytes, and ELAN_REG_END,
+    /// the all-zero terminator.
+    fn elan_reg(&self) -> Option<DataRow> {
+        if !self.fits(12) {
+            return None;
+        }
+        let [addr, width, value]: [u32; 3] = self.dwords();
+        if [addr, width, value] == [0; 3] {
+            return Some(DataRow::new(12, "ELAN_REG_END".to_string()));
+        }
+        let in_mmcr = addr.wrapping_sub(crate::mmcr::MMCR_BASE) < 0x1000;
+        (in_mmcr && matches!(width, 1 | 2 | 4)).then(|| {
+            let digits = 2 * width as usize;
+            let text = format!(
+                "ELAN_REG\t{}, {width}, {value:#0w$x}",
+                self.name(addr),
+                w = digits + 2
+            );
+            DataRow::new(12, text)
+        })
+    }
+
+    /// PHYS_MEM_DESC: 5-dword VxWorks PHYS_MEM_DESC row {virtualAddr,
+    /// physicalAddr, len, initialStateMask, initialState}, and
+    /// PHYS_MEM_DESC_DUMMY, an unused all-ones slot. The addresses are
+    /// physical memory, not firmware VAs, so they stay numeric.
+    fn phys_mem_desc(&self) -> Option<DataRow> {
+        if !self.fits_named(20) {
+            return None;
+        }
+        let d: [u32; 5] = self.dwords();
+        if d == [u32::MAX; 5] {
+            return Some(DataRow::new(20, "PHYS_MEM_DESC_DUMMY".to_string()));
+        }
+        let args = d.map(|v| format!("{v:#010x}")).join(", ");
+        Some(DataRow::new(20, format!("PHYS_MEM_DESC\t{args}")))
     }
 
     /// A `_identifier\0` symbol name, or a plain `identifier\0` referenced

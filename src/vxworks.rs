@@ -74,6 +74,21 @@ pub struct SymbolTable {
     pub plain_name_strings: HashMap<u32, String>,
 }
 
+impl SymbolTable {
+    /// The VA of the symbol `name` and the VA of the next symbol after it,
+    /// or `u32::MAX` for the last one.
+    pub fn extent(&self, name: &str) -> Option<(u32, u32)> {
+        let (&start, _) = self.symbols.iter().find(|(_, s)| s.name == name)?;
+        let after = (std::ops::Bound::Excluded(start), std::ops::Bound::Unbounded);
+        let end = self
+            .symbols
+            .range(after)
+            .next()
+            .map_or(u32::MAX, |(&va, _)| va);
+        Some((start, end))
+    }
+}
+
 /// Parse all symbols from the VxWorks symbol table embedded in the firmware.
 pub fn parse_symbol_table(fw: &Firmware) -> SymbolTable {
     // Step 1: collect every "_identifier\0" string and its VA.
