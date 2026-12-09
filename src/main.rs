@@ -14,16 +14,18 @@ mod csr;
 mod discover;
 mod firmware;
 mod format;
+mod labels;
 mod output;
 mod vxworks;
 mod x86;
 
 use discover::CodeMap;
 use firmware::Firmware;
-use output::{
-    OutputContext, build_asm_string, collect_referenced_auto_labels, compute_auto_labels,
-    generate_output, insn_interior_labels, referenced_auto_labels, shadowed_code_starts,
+use labels::{
+    collect_referenced_auto_labels, compute_auto_labels, insn_interior_labels,
+    referenced_auto_labels, shadowed_code_starts,
 };
+use output::{OutputContext, build_asm_string, generate_output};
 
 #[derive(Parser)]
 #[command(name = "mbm-decompiler")]
