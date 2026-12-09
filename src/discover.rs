@@ -8,26 +8,29 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use iced_x86::{Instruction, Mnemonic};
+
 use crate::firmware::{Firmware, cstring_len, is_str_byte, read_dwords, read_u32_le};
 use crate::vxworks::{SYM_TYPE_TEXT, Symbol, SymtabEntry, is_text_data_symbol};
 use crate::x86::{
     get_branch_target, is_block_terminator, is_call, is_conditional_branch, is_loope_or_loopne,
 };
 
-/// Instructions that never appear in compiled C code: decoding one means the
-/// scan has wandered into data.
-fn is_suspicious_mnemonic(insn: &iced_x86::Instruction) -> bool {
+/// True if the 32-bit `insn` at `off` never appears in compiled C code, so
+/// decoding it means the scan has wandered into data: BCD/ASCII adjust,
+/// enter, into, or `add [eax], al` (00 00).
+fn looks_like_data_insn(content: &[u8], off: usize, insn: &Instruction) -> bool {
     matches!(
         insn.mnemonic(),
-        iced_x86::Mnemonic::Daa
-            | iced_x86::Mnemonic::Das
-            | iced_x86::Mnemonic::Aas
-            | iced_x86::Mnemonic::Aaa
-            | iced_x86::Mnemonic::Aad
-            | iced_x86::Mnemonic::Aam
-            | iced_x86::Mnemonic::Enter
-            | iced_x86::Mnemonic::Into
-    )
+        Mnemonic::Daa
+            | Mnemonic::Das
+            | Mnemonic::Aas
+            | Mnemonic::Aaa
+            | Mnemonic::Aad
+            | Mnemonic::Aam
+            | Mnemonic::Enter
+            | Mnemonic::Into
+    ) || content[off..].starts_with(&[0x00, 0x00])
 }
 
 /// Upper bound on the entries scanned in one indirect jump or call table.
@@ -63,59 +66,50 @@ pub fn discover_code(
         // Linear sweep from this entry point.
         let mut off = start_off;
         while let Some(insn) = fw.decode(off, bits) {
-            // BCD/ASCII adjust instructions, enter, into, and null-byte pairs
-            // (add [eax],al, opcode 0x00 0x00) never appear in compiled C
-            // code; stop rather than decode garbage data.
-            if is_suspicious_mnemonic(&insn) {
-                break;
-            }
-            if insn.len() == 2
-                && fw.content[off] == 0x00
-                && off + 1 < fw.content.len()
-                && fw.content[off + 1] == 0x00
-            {
+            // Stop rather than decode garbage data. The 16-bit walk skips
+            // this check: it starts only from annotated entry points in
+            // hand-written startup code, not from guessed ones.
+            if bits == 32 && looks_like_data_insn(&fw.content, off, &insn) {
                 break;
             }
 
-            let insn_len = insn.len();
             code_offsets.insert(off);
 
             // Enqueue branch targets.
-            if is_conditional_branch(&insn)
-                || insn.mnemonic() == iced_x86::Mnemonic::Jmp
-                || is_call(&insn)
-            {
-                if let Some(target) = get_branch_target(&insn) {
-                    if fw.contains_va(target) && !visited.contains(&target) {
-                        queue.push_back(target);
-                    }
+            let is_jmp_or_call = insn.mnemonic() == Mnemonic::Jmp || is_call(&insn);
+            if is_jmp_or_call || is_conditional_branch(&insn) {
+                if let Some(target) = get_branch_target(&insn)
+                    && fw.contains_va(target)
+                    && !visited.contains(&target)
+                {
+                    queue.push_back(target);
                 }
                 // Indirect dispatch through a dword pointer table:
                 //   jmp  dword [reg*4 + table_va]   (switch)
                 //   call dword [reg*4 + table_va]   (handler/vtable)
                 // Scan the table entries as code entry points.
-                if bits == 32 && (insn.mnemonic() == iced_x86::Mnemonic::Jmp || is_call(&insn)) {
-                    if let Some(table_va) = jump_table_base(&insn) {
-                        if let Some(tbl_off) = fw.va_to_offset(table_va) {
-                            let targets = fw.content[tbl_off..]
-                                .chunks_exact(4)
-                                .take(MAX_TABLE_ENTRIES)
-                                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
-                                .take_while(|&t| fw.contains_va(t) && t < text_end_va);
-                            for target in targets {
-                                if !visited.contains(&target) {
-                                    queue.push_back(target);
-                                }
-                            }
+                if bits == 32
+                    && is_jmp_or_call
+                    && let Some(table_va) = jump_table_base(&insn)
+                    && let Some(tbl_off) = fw.va_to_offset(table_va)
+                {
+                    let targets = fw.content[tbl_off..]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .take(MAX_TABLE_ENTRIES)
+                        .map(|w| u32::from_le_bytes(*w))
+                        .take_while(|&t| fw.contains_va(t) && t < text_end_va);
+                    for target in targets {
+                        if !visited.contains(&target) {
+                            queue.push_back(target);
                         }
                     }
                 }
             }
 
-            let is_term = is_block_terminator(&insn);
-            off += insn_len;
-
-            if is_term {
+            off += insn.len();
+            if is_block_terminator(&insn) {
                 break;
             }
         }
@@ -580,14 +574,7 @@ pub fn discover_uncovered_code(
     let mut coverage = vec![0u8; len];
     for &off in code_offsets.iter() {
         if let Some(insn) = fw.decode_at(off, bit16_offsets) {
-            if coverage[off] == 0 {
-                coverage[off] = 1;
-            }
-            for c in &mut coverage[off + 1..off + insn.len()] {
-                if *c == 0 {
-                    *c = 2;
-                }
-            }
+            mark_insn(&mut coverage, off, insn.len());
         }
     }
 
@@ -632,10 +619,7 @@ pub fn discover_uncovered_code(
             let Some(insn) = fw.decode(cur, 32) else {
                 break false;
             };
-            // BCD/ASCII adjust instructions, enter, and into never appear in
-            // compiled C code; their presence signals garbage data being
-            // decoded as code.
-            if is_suspicious_mnemonic(&insn) {
+            if looks_like_data_insn(content, cur, &insn) {
                 break false;
             }
             // A conditional branch whose target is the immediately following
@@ -654,7 +638,7 @@ pub fn discover_uncovered_code(
                 // garbage data is being decoded. Real backward branches
                 // in compiled C either loop within the current run or
                 // merge into already-discovered code.
-                if target < fw.offset_to_va(off) {
+                if target < entry_va {
                     let not_known = fw.va_to_offset(target).is_none_or(|t| coverage[t] == 0);
                     if not_known {
                         break false;
@@ -679,10 +663,6 @@ pub fn discover_uncovered_code(
                     break false;
                 }
             }
-            if insn.len() == 2 && content[cur] == 0x00 && cur + 1 < len && content[cur + 1] == 0x00
-            {
-                break false;
-            }
             run.push((cur, insn.len()));
             count += 1;
             let term = is_block_terminator(&insn);
@@ -702,25 +682,14 @@ pub fn discover_uncovered_code(
         if accepted && !overlaps_protected {
             entries.push(entry_va);
             for &(start, insn_len) in &run {
-                if coverage[start] == 0 {
-                    coverage[start] = 1;
-                }
-                for c in &mut coverage[start + 1..start + insn_len] {
-                    if *c == 0 {
-                        *c = 2;
-                    }
-                }
+                mark_insn(&mut coverage, start, insn_len);
             }
             code_offsets.extend(run.iter().map(|&(start, _)| start));
         } else if hit_terminator && !overlaps_protected {
             // Short but cleanly-terminated run (e.g. a 3-instruction dispatch
             // stub): block scans from its interior (see short_run_interiors).
-            let run_end = run.last().map(|&(s, l)| s + l).unwrap_or(off + 4);
-            let mut skip = off + 4;
-            while skip < run_end {
-                short_run_interiors.insert(skip);
-                skip += 4;
-            }
+            let run_end = run.last().map_or(off + 4, |&(s, l)| s + l);
+            short_run_interiors.extend((off + 4..run_end).step_by(4));
         }
         off += 4;
     }
@@ -728,9 +697,19 @@ pub fn discover_uncovered_code(
     entries
 }
 
+/// Record an instruction in a `discover_uncovered_code` coverage map: 1 at
+/// its first byte and 2 on the rest, keeping any byte already marked.
+fn mark_insn(coverage: &mut [u8], start: usize, len: usize) {
+    for (i, c) in coverage[start..start + len].iter_mut().enumerate() {
+        if *c == 0 {
+            *c = if i == 0 { 1 } else { 2 };
+        }
+    }
+}
+
 /// If operand 0 of `insn` is `[reg*4 + disp32]` with no base register, as in
 /// an indirect jump or call through a table, return disp32: the table base VA.
-pub fn jump_table_base(insn: &iced_x86::Instruction) -> Option<u32> {
+pub fn jump_table_base(insn: &Instruction) -> Option<u32> {
     use iced_x86::{OpKind, Register};
     let disp = insn.memory_displacement64() as u32;
     (insn.op0_kind() == OpKind::Memory
