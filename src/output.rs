@@ -138,7 +138,7 @@ pub fn generate_output(
     Ok(())
 }
 
-// ─── linker script + Makefile ────────────────────────────────────────────────
+// Linker script and Makefile
 
 fn write_lds(path: &Path, base_va: u32) -> Result<()> {
     let lds = format!(
@@ -211,7 +211,7 @@ clean:
     std::fs::write(path, mk).with_context(|| format!("Writing {}", path.display()))
 }
 
-// ─── assembly ────────────────────────────────────────────────────────────────
+// Assembly
 
 /// Emit `slice` as `db`/`dd` directives, substituting any known firmware VA
 /// appearing as a 4-byte little-endian value in the instruction bytes with a
@@ -352,7 +352,7 @@ struct EnclosingSym<'a> {
     /// Raw VxWorks name.
     name: &'a str,
     va: u32,
-    /// A vc_table_* symbol with a 0xffffffff×4 row. Keeps uniform padding
+    /// A vc_table_* symbol with a row of four 0xffffffff dwords. Keeps uniform padding
     /// blocks from being read as VC_ENTRY rows.
     vc_sentinel: bool,
 }
@@ -1141,7 +1141,7 @@ impl RowSite<'_> {
             && (self.prev_row == Row::Float || next_normal))
             .then(|| {
                 let fval = ext80_to_f64(ew, mh, ml);
-                let text = format!("EXT80\t0x{ml:08x}, 0x{mh:08x}, 0x{ew:08x}\t; ≈ {fval}");
+                let text = format!("EXT80\t0x{ml:08x}, 0x{mh:08x}, 0x{ew:08x}\t; ~{fval}");
                 DataRow::new(12, text).kind(Row::Float)
             })
     }
@@ -1183,8 +1183,8 @@ impl RowSite<'_> {
         // a printable run that extends past the 4-byte boundary: emit
         // the null as a bare db so the next row sees the string.
         // Without this, the generic dd emitter swallows \0+printable
-        // bytes as an opaque word (e.g. \0Unk → dd 0x6b6e5500) and
-        // splits the string (e.g. "Unknown" → dd + "nown...").
+        // bytes as an opaque word (e.g. \0Unk -> dd 0x6b6e5500) and
+        // splits the string (e.g. "Unknown" -> dd + "nown...").
         (z == 1 && off.is_multiple_of(4) && text_run_len(content, off + 1, is_db_text_byte) >= 4)
             .then(|| DataRow::new(1, "db\t0x00".to_string()))
     }
@@ -1368,7 +1368,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     out
 }
 
-/// True if the symbol at `va` holds a 0xffffffff×4 row at a dword offset
+/// True if the symbol at `va` holds a row of four 0xffffffff dwords at a dword offset
 /// from its start, before the next symbol.
 fn has_vc_sentinel(ctx: &OutputContext, va: u32) -> bool {
     let content = &ctx.fw.content;
@@ -1653,7 +1653,7 @@ fn lea_nop_len(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Walk all code offsets and build a reverse call map:
-/// target_va → ascending list of caller VAs (call instructions only).
+/// target_va -> ascending list of caller VAs (call instructions only).
 /// Used to emit `; xref:` cross-reference comments at function labels.
 fn collect_callers(ctx: &OutputContext) -> HashMap<u32, Vec<u32>> {
     let mut callers: HashMap<u32, Vec<u32>> = HashMap::new();

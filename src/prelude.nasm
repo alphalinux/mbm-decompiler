@@ -94,7 +94,7 @@ VXSYM_BSS	equ 0x00090000
 	dd	%3			; (sign<<31)|biased_exp (bias 16383)
 %endmacro
 
-; VC_ENTRY: one row of a vc_table_N structure (4 small-value dwords, terminated by -1×4).
+; VC_ENTRY: one row of a vc_table_N structure (4 small-value dwords, terminated by four -1 dwords).
 %macro VC_ENTRY 4
 	dd	%1, %2, %3, %4
 %endmacro

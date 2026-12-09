@@ -331,11 +331,12 @@ fn collect_data_pointer_targets(
 ///
 /// Returns `(labels, must_keep)` where `must_keep` is the subset of
 /// `collect_code_targets` results (branch/call targets, VA immediates,
-/// absolute memory references) that must never be pruned, even if they
-/// appear unreferenced. A branch target can become unreferenced
-/// when a label falls inside its source instruction (splitting it into db
-/// bytes), which suppresses the `L_0x…` reference, but the label must still
-/// be defined so NASM resolves it without emitting an R_386_PC8 relocation.
+/// absolute memory references) that pruning must keep even when nothing
+/// seems to reference them. A branch with a label inside its own bytes is
+/// emitted as `db`, so the reference scan never sees its target. If pruning
+/// then removed the inner label, the branch would come back as an
+/// instruction naming a target with no label, and NASM would emit an
+/// R_386_PC8 relocation for it.
 pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) {
     let bootstrap_map = ctx.without_labels().symbol_map();
     let code_targets = collect_code_targets(ctx, &bootstrap_map);

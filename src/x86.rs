@@ -63,7 +63,7 @@ pub fn opcode_hint(bytes: &[u8]) -> Option<OpcodeHint> {
 
     // Shift/rotate by 1 using `c0 /r 01` (byte) or `c1 /r 01` (word/dword).
     // NASM uses the shorter `d0 /r` / `d1 /r` form (implicit count=1),
-    // e.g. `66 c1 eb 01` (SHR BX, 1) → `66 d1 eb` (3 bytes).
+    // e.g. `66 c1 eb 01` (SHR BX, 1) -> `66 d1 eb` (3 bytes).
     if op.len() >= 3 && matches!(op[0], 0xc0 | 0xc1) && bytes.last() == Some(&0x01) {
         return Some(OpcodeHint::StrictImm("strict byte"));
     }
@@ -132,14 +132,14 @@ fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
     // INC/DEC/PUSH r32 via `ff /0` / `ff /1` / `ff /6` (2-byte ModRM form)
     // where the operand is a register (mod=11). NASM in BITS 32 uses the 1-byte
     // short opcodes: `40+rd` (INC), `48+rd` (DEC), `50+rd` (PUSH).
-    // 16-bit variants with 66h prefix: 3 bytes → 2 bytes.
+    // 16-bit variants with 66h prefix: 3 bytes -> 2 bytes.
     if op.first() == Some(&0xff) && op_mod == 3 && matches!(op_reg, 0 | 1 | 6) {
         return true;
     }
 
     // MOV r/m32, imm32 via `c7 /0` (6 bytes) where operand is a register (mod=11).
     // NASM uses the shorter `b8+rd imm32` form (5 bytes).
-    // 16-bit variant: `66 c7 /0 mod=11` (5 bytes) → `66 b8+rd imm16` (4 bytes).
+    // 16-bit variant: `66 c7 /0 mod=11` (5 bytes) -> `66 b8+rd imm16` (4 bytes).
     if op.first() == Some(&0xc7) && op_mod == 3 && op_reg == 0 {
         return true;
     }
@@ -150,7 +150,7 @@ fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
     // Segment overrides need no case here: NasmFormatter emits them with
     // show_useless_prefixes=true.
     // Skip string instructions where 0x67 changes address size (meaningful there).
-    // Exclude outs, movs, cmps and lods (6e/6f, a4–a7, ac/ad): 0x67 on these
+    // Exclude outs, movs, cmps and lods (6e/6f, a4-a7, ac/ad): 0x67 on these
     // changes SI/DI addressing size and is not a useless prefix. stos, scas,
     // ins, jcxz and loop are not listed; they land here as having no memory
     // operand and fall back to raw bytes.

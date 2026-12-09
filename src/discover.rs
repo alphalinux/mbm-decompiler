@@ -111,11 +111,17 @@ pub fn discover_code(
     code_offsets
 }
 
+/// True if `b` is an ADD r/m opcode (0x00-0x03), which never starts a
+/// function prologue.
+fn is_add_rm_opcode(b: u8) -> bool {
+    b <= 0x03
+}
+
 /// True if a TEXT symbol at content offset `off` is data rather than a
-/// function entry: its first byte is an ADD r/m opcode (0x00-0x03), never a
-/// function prologue, or it looks like a C string.
+/// function entry: its first byte is an ADD r/m opcode, or it looks like a
+/// C string.
 pub fn text_symbol_looks_like_data(fw: &Firmware, off: usize) -> bool {
-    fw.content[off] <= 0x03 || looks_like_text_string(fw, off)
+    is_add_rm_opcode(fw.content[off]) || looks_like_text_string(fw, off)
 }
 
 /// Returns true if the bytes at `off` look like an in-`.text` C string rather
@@ -195,7 +201,7 @@ fn push_padding_nop(offs: &mut Vec<usize>, off: usize, nlen: usize, content: &[u
 
 /// Fill inter-function NOP/alignment gaps into `code_offsets`.
 ///
-/// After each block-terminator (`ret`, `jmp`, …) that is followed by bytes
+/// After each block-terminator (`ret`, `jmp`, ...) that is followed by bytes
 /// not already in `code_offsets`, adds any gap consisting entirely of known
 /// NOP/alignment sequences up to the next offset in `boundary_offsets`.
 ///
@@ -271,7 +277,7 @@ pub fn fill_padding_gaps(
     }
 
     // Second pass: backward NOP scan from each boundary.
-    // Handles data→code transitions where NOPs follow a data region rather than
+    // Handles data->code transitions where NOPs follow a data region rather than
     // a block terminator; these are invisible to the forward pass above.
     // The NOP-only restriction still applies; non-NOP bytes terminate the scan.
     for &gap_end in boundary_offsets.iter() {
@@ -336,7 +342,7 @@ pub fn protected_offsets(fw: &Firmware, symtab: &SymbolTable) -> Vec<bool> {
     };
 
     // VxWorks name strings: ASCII symbol name bytes decode as 8+
-    // valid x86 instructions (e.g. `_ctable_verbose` → arpl/insb/jcc/…) and
+    // valid x86 instructions (e.g. `_ctable_verbose` -> arpl/insb/jcc/...) and
     // the heuristic would misclassify them without this guard.
     // An `_identifier\0` string holds the name, its `_` and its NUL; a plain
     // one the name and its NUL.
@@ -378,9 +384,9 @@ pub fn protected_offsets(fw: &Firmware, symtab: &SymbolTable) -> Vec<bool> {
         }
         off += n.max(1);
     }
-    // Protect runs of ≥ 3 consecutive 4-byte-aligned firmware VA values.
+    // Protect runs of >= 3 consecutive 4-byte-aligned firmware VA values.
     // Such arrays (switch/dispatch jump tables) decode as short "instructions"
-    // (clc, pop ss, adc al, …) but are data; classifying them as code causes
+    // (clc, pop ss, adc al, ...) but are data; classifying them as code causes
     // wrong instruction boundaries and size mismatches in the output.
     let mut i = 0;
     while i + 4 <= len {
@@ -405,9 +411,9 @@ pub fn protected_offsets(fw: &Firmware, symtab: &SymbolTable) -> Vec<bool> {
         }
         i = j.max(i + 4);
     }
-    // Protect runs of ≥ 8 consecutive 2-byte LE values with a constant
-    // non-zero high byte (e.g. 0xe000, 0xe001, …, 0xe0ff). Such tables
-    // decode as valid x86 sequences (loopne, add variants, …) but are
+    // Protect runs of >= 8 consecutive 2-byte LE values with a constant
+    // non-zero high byte (e.g. 0xe000, 0xe001, ..., 0xe0ff). Such tables
+    // decode as valid x86 sequences (loopne, add variants, ...) but are
     // structured data, not code. A run of one repeated byte is
     // padding (0x90, 0xcc), which is left alone. Pairs are read at both
     // byte alignments.
@@ -521,10 +527,9 @@ pub fn discover_uncovered_code(
             off += 4;
             continue;
         }
-        // Opcodes 0x00–0x03 (ADD r/m, r8/r32) are never function prologues.
         // Sequences like `03 e0` (add esp,eax) inside data tables pass the
-        // 8-instruction heuristic but are clearly not code entry points.
-        if content[off] <= 0x03 {
+        // 8-instruction heuristic but are not code entry points.
+        if is_add_rm_opcode(content[off]) {
             off += 4;
             continue;
         }
@@ -721,7 +726,7 @@ pub fn jump_table_entries(
 /// The instructions at a set of code offsets, decoded, and the bytes they
 /// cover.
 pub struct CodeMap {
-    /// Content offset of each instruction → the instruction.
+    /// Content offset of each instruction -> the instruction.
     pub insns: BTreeMap<usize, Instruction>,
     /// True for every byte of every instruction, start or interior.
     pub is_code: Vec<bool>,

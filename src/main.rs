@@ -303,9 +303,9 @@ fn finalize_labels(base: &OutputContext, uncovered_entries: &[u32]) -> String {
     //
     //  1. Build a first NASM pass to find which labels ARE referenced
     //     symbolically (e.g. by dispatch-table `dd L_0x...` entries).
-    //  2. Interior labels with no symbolic reference → remove from auto_labels
+    //  2. Interior labels with no symbolic reference -> remove from auto_labels
     //     entirely (the covering instruction reassembles identically without them).
-    //  3. Boundary labels with no symbolic reference → annotate "; dead".
+    //  3. Boundary labels with no symbolic reference -> annotate "; dead".
 
     // Step 1: find the labels the first pass references.
     let first_asm = build_asm_string(&base.with_labels(&auto_labels, &dead_entries));

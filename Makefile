@@ -3,8 +3,8 @@
 #
 # Usage:
 #   make              decompile, assemble, check
-#   make decompile    run decompiler → output/firmware.nasm
-#   make assemble     assemble output/firmware.nasm → output/firmware_content.bin
+#   make decompile    run decompiler -> output/firmware.nasm
+#   make assemble     assemble output/firmware.nasm -> output/firmware_content.bin
 #   make check        byte-exact comparison against the original image
 #   make firmware.bin build patched firmware image (header + content)
 #   make clean        remove generated build artifacts

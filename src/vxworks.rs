@@ -213,7 +213,7 @@ pub fn parse_symbol_table(fw: &Firmware) -> SymbolTable {
 
     // Step 3: filter name_strings to only strings actually referenced as name_ptr
     // values. BSS address fields can contain bytes that accidentally match the
-    // _identifier\0 pattern (e.g. 0x00325f00 → 00 5f 32 00 → preceding-NUL + "_2\0"),
+    // _identifier\0 pattern (e.g. 0x00325f00 -> 00 5f 32 00 -> preceding-NUL + "_2\0"),
     // causing first_label_inside() to block VXSYM emission for the entry that contains
     // them. Keeping only referenced strings eliminates all such false positives.
     let referenced: BTreeSet<u32> = entries

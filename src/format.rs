@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Instruction → NASM string formatter.
+//! Instruction -> NASM string formatter.
 //!
 //! Uses iced-x86 NasmFormatter for instruction text, adds the size hints
 //! (`strict`, `[byte 0+reg]`, ...) NASM needs to reproduce each encoding,
@@ -24,7 +24,7 @@ pub struct SymbolMap<'a> {
     /// Auto-generated `L_0x...` labels: branch, call, immediate, memory
     /// operand and data pointer targets.
     pub auto_labels: &'a HashSet<u32>,
-    /// VxWorks `_identifier\0` name strings: VA → identifier (without leading `_`).
+    /// VxWorks `_identifier\0` name strings: VA -> identifier (without leading `_`).
     pub name_strings: &'a HashMap<u32, String>,
     /// Plain `identifier\0` name strings (no leading `_`) referenced by SMV entries.
     pub plain_name_strings: &'a HashMap<u32, String>,

@@ -218,7 +218,7 @@ def kind(u):
 for u in units:
     u["kind"] = kind(u)
 
-DATA_MARK = "; data"  # code→data transition banner emitted by the decompiler
+DATA_MARK = "; data"  # code->data transition banner emitted by the decompiler
 
 
 def is_data_mark(s):
