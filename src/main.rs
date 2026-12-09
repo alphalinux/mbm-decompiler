@@ -128,11 +128,10 @@ fn main() -> Result<()> {
         "Unreachable code entry points found: {}",
         uncovered_entries.len()
     );
-    let uncovered_entry_vas: HashSet<u32> = uncovered_entries.iter().copied().collect();
     // The scan is linear; BFS reaches the shared epilogues it jumps to.
     code_offsets.extend(discover::discover_code(
         &fw,
-        uncovered_entries,
+        uncovered_entries.iter().copied(),
         text_end_va,
         32,
     ));
@@ -149,8 +148,7 @@ fn main() -> Result<()> {
 
     // Bootstrap auto-labels from the pre-fill code_offsets; they serve only as
     // gap-fill boundaries and are recomputed after the fill.
-    let empty_labels: HashSet<u32> = HashSet::new();
-    let empty_dead: HashSet<u32> = HashSet::new();
+    let no_labels: HashSet<u32> = HashSet::new();
     let bootstrap_code = CodeMap::new(&fw, &code_offsets, &bit16_code_offsets);
     let bootstrap_ctx = OutputContext {
         fw: &fw,
@@ -160,8 +158,8 @@ fn main() -> Result<()> {
         text_end_va,
         code: &bootstrap_code,
         annotations: &annotations,
-        auto_labels: &empty_labels,
-        dead_entries: &empty_dead,
+        auto_labels: &no_labels,
+        dead_entries: &no_labels,
         loose_encoding: args.loose,
     };
     let (bootstrap_labels, _) = compute_auto_labels(&bootstrap_ctx);
@@ -198,8 +196,8 @@ fn main() -> Result<()> {
         text_end_va,
         code: &code,
         annotations: &annotations,
-        auto_labels: &empty_labels,
-        dead_entries: &empty_dead,
+        auto_labels: &no_labels,
+        dead_entries: &no_labels,
         loose_encoding: args.loose,
     };
     // Recompute auto-labels and must_keep with the FINAL code_offsets (after
@@ -233,7 +231,7 @@ fn main() -> Result<()> {
     // byte span in the emitter's linear pass) because adding a label there splits
     // the instruction into db bytes and causes cascading errors.
     let shadowed = shadowed_code_starts(&base);
-    let mut dead_entries: HashSet<u32> = uncovered_entry_vas
+    let mut dead_entries: HashSet<u32> = uncovered_entries
         .iter()
         .copied()
         .filter(|va| {
