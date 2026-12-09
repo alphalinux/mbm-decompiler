@@ -19,7 +19,8 @@ pub struct FunctionInfo {
 #[derive(Debug, Default)]
 pub struct Annotations {
     pub functions: HashMap<u32, FunctionInfo>,
-    /// labels.json: label names for data locations not in the symbol table.
+    /// Label names by VA: labels.json, plus the generated MMCR and RAM
+    /// variable names that labels.json does not override.
     pub labels: HashMap<u32, String>,
     /// comments.json: comment text.
     pub comments: HashMap<u32, String>,
@@ -27,6 +28,13 @@ pub struct Annotations {
 }
 
 impl Annotations {
+    /// Add generated label names for the VAs labels.json does not name.
+    pub fn add_default_labels(&mut self, labels: impl IntoIterator<Item = (u32, String)>) {
+        for (va, name) in labels {
+            self.labels.entry(va).or_insert(name);
+        }
+    }
+
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
         let bit16_entries_raw: Vec<String> = load_optional_json(&dir.join("bit16_entries.json"))?;
         let bit16_entries: Vec<u32> = bit16_entries_raw
@@ -80,9 +88,11 @@ fn parse_addr_map<V>(raw: HashMap<String, V>) -> Result<HashMap<u32, V>> {
 
 /// An address in the annotation files, hex with or without `0x`.
 fn parse_hex_addr(s: &str) -> Result<u32> {
-    let s = s
-        .strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .unwrap_or(s);
+    let s = strip_hex_prefix(s).unwrap_or(s);
     u32::from_str_radix(s, 16).context("Not a valid hex u32")
+}
+
+/// `s` without its `0x` or `0X` prefix, if it has one.
+pub fn strip_hex_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
 }

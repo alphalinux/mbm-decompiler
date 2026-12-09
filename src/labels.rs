@@ -2,12 +2,13 @@
 //! Auto-label analysis: which firmware VAs get an `L_0x...` label, and
 //! which of those the emitted NASM references.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
-use crate::discover::{jump_table_base, jump_table_entries};
-use crate::firmware::{cstring_len, is_db_text_byte, is_str_byte, read_u32_le};
+use crate::discover::{CodeMap, jump_table_base, jump_table_entries};
+use crate::firmware::{Firmware, cstring_len, is_db_text_byte, is_str_byte, read_u32_le};
 use crate::format::SymbolMap;
 use crate::output::OutputContext;
+use crate::vxworks::{SYM_TYPE_BSS, SymbolTable};
 use crate::x86::{
     find_absolute_mem_ref, find_va_immediate, get_branch_target, is_bitop_reg_imm, is_branch,
     is_conditional_branch,
@@ -228,6 +229,46 @@ fn is_insn_interior_va(ctx: &OutputContext, va: u32) -> bool {
     ctx.fw
         .va_to_offset(va)
         .is_some_and(|t_off| target_is_insn_interior(ctx, t_off))
+}
+
+/// How far past the last BSS symbol a RAM variable may lie.
+const BSS_TAIL: u32 = 0x1000;
+
+/// The placeholder name of the RAM variable at `va`, as in `B_0x002cd89c`.
+pub fn ram_var_name(va: u32) -> String {
+    format!("B_0x{va:08x}")
+}
+
+/// Placeholder names for the static RAM variables that the code addresses
+/// absolutely but the symbol table does not name: each absolute memory
+/// operand and VA-like immediate (the operands `format_instruction`
+/// substitutes) between the end of the image and just past the last BSS
+/// symbol. Named `B_0x<va>`; labels.json names override them.
+pub fn ram_variable_labels(
+    fw: &Firmware,
+    symtab: &SymbolTable,
+    code: &CodeMap,
+) -> Vec<(u32, String)> {
+    let lo = fw.base_va + fw.content.len() as u32;
+    let Some(last_bss) = (symtab.symbols.iter().rev())
+        .find(|(_, s)| s.sym_type == SYM_TYPE_BSS)
+        .map(|(&va, _)| va)
+    else {
+        return Vec::new();
+    };
+    let hi = last_bss + BSS_TAIL;
+    let is_ram_var = |v: u32| (lo..hi).contains(&v) && !symtab.symbols.contains_key(&v);
+    let mut vas: BTreeSet<u32> = BTreeSet::new();
+    // Direct branch targets are code, but `call [var]` reads a RAM variable.
+    for insn in code
+        .insns
+        .values()
+        .filter(|i| get_branch_target(i).is_none())
+    {
+        vas.extend(find_absolute_mem_ref(insn, is_ram_var));
+        vas.extend(find_va_immediate(insn, is_ram_var));
+    }
+    vas.into_iter().map(|va| (va, ram_var_name(va))).collect()
 }
 
 /// Data symbols that hold no firmware pointers. sysPhysMemDesc maps

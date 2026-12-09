@@ -236,16 +236,18 @@ pub fn format_instruction(
             };
         }
     } else {
-        // Substitute firmware VA immediates and memory references.
-        if let Some(va) = find_va_immediate(insn, |v| sym.is_known_va(v))
-            && let Some(name) = sym.name_for(va)
-        {
-            text = replace_hex_imm(&text, va, &name);
-        }
+        // Substitute firmware VA memory references, then immediates. In
+        // that order, a name holding the hex of the same VA (`B_0x...`)
+        // cannot be matched again when both operands are that VA.
         if let Some(va) = find_absolute_mem_ref(insn, |v| sym.is_known_va(v))
             && let Some(name) = sym.name_for(va)
         {
             text = replace_hex_va(&text, va, &name);
+        }
+        if let Some(va) = find_va_immediate(insn, |v| sym.is_known_va(v))
+            && let Some(name) = sym.name_for(va)
+        {
+            text = replace_hex_imm(&text, va, &name);
         }
     }
 

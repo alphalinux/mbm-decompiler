@@ -91,6 +91,14 @@ impl<'a> OutputContext<'a> {
         }
     }
 
+    /// This context with `auto_labels`.
+    pub fn with_auto_labels(&self, auto_labels: &'a HashSet<u32>) -> Self {
+        Self {
+            auto_labels,
+            ..*self
+        }
+    }
+
     /// This context with `auto_labels` and `dead_entries`.
     pub fn with_labels(
         &self,
@@ -98,9 +106,8 @@ impl<'a> OutputContext<'a> {
         dead_entries: &'a HashSet<u32>,
     ) -> Self {
         Self {
-            auto_labels,
             dead_entries,
-            ..*self
+            ..self.with_auto_labels(auto_labels)
         }
     }
 }
@@ -1254,7 +1261,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
     // Annotation labels outside the firmware VA range (e.g. BSS/RAM variables)
     // are substituted into code but need an `equ` definition to be resolved.
-    let (mut mmcr_labels, mut ext_labels): (Labels, Labels) = (ctx.annotations.labels.iter())
+    let (mut mmcr_labels, ext_labels): (Labels, Labels) = (ctx.annotations.labels.iter())
         .filter(|&(&va, _)| !ctx.fw.contains_va(va))
         .map(|(&va, name)| (va, name.as_str()))
         .partition(|&(va, _)| crate::mmcr::is_mmcr_reg(va));
@@ -1264,11 +1271,22 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         "AMD Elan SC520 MMCR registers (Register Set Manual, Table 1-1)",
         &mmcr_labels,
     );
+    // A labels.json name replaces the placeholder, so only a placeholder is
+    // still an unnamed variable.
+    let (mut ram_vars, mut ext_labels): (Labels, Labels) = ext_labels
+        .into_iter()
+        .partition(|&(va, name)| name == crate::labels::ram_var_name(va));
     ext_labels.sort_unstable();
     emit_equ_block(
         &mut out,
         "Annotation labels outside firmware image (RAM addresses)",
         &ext_labels,
+    );
+    ram_vars.sort_unstable();
+    emit_equ_block(
+        &mut out,
+        "Unnamed static RAM variables (name them in labels.json)",
+        &ram_vars,
     );
 
     writeln!(out, "section .text align=1").unwrap();

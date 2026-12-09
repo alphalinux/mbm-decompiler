@@ -65,7 +65,7 @@ struct Args {
 
 /// A command-line number: hex with a `0x` prefix, decimal without.
 fn parse_u32_arg(s: &str) -> Result<u32, String> {
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+    if let Some(hex) = annotations::strip_hex_prefix(s) {
         u32::from_str_radix(hex, 16).map_err(|e| e.to_string())
     } else {
         s.parse::<u32>().map_err(|e| e.to_string())
@@ -93,13 +93,11 @@ fn main() -> Result<()> {
     );
 
     let mut annotations = Annotations::load_from_dir(&args.annotations)?;
-    // Name the SC520 MMCR registers, unless labels.json already does.
-    for (va, name) in mmcr::mmcr_labels() {
-        annotations.labels.entry(va).or_insert(name);
-    }
+    annotations.add_default_labels(mmcr::mmcr_labels());
 
     let found = discover(&fw, &symtab, &annotations, args.loose);
     let code = CodeMap::new(&fw, &found.code_offsets, &found.bit16_code_offsets);
+    annotations.add_default_labels(labels::ram_variable_labels(&fw, &symtab, &code));
     let data_bytes = code.is_code.iter().filter(|&&c| !c).count();
     println!(
         "Data / uncovered bytes: {}  ({:.1}%)",
@@ -252,14 +250,13 @@ fn finalize_labels(base: &OutputContext, uncovered_entries: &[u32]) -> String {
     // A fast structural scan (no string building) finds which labels are
     // referenced. It reports candidate targets filtered by membership in
     // auto_labels, so one pass is a fixed point.
-    let referenced =
-        collect_referenced_auto_labels(&base.with_labels(&auto_labels, base.dead_entries));
+    let referenced = collect_referenced_auto_labels(&base.with_auto_labels(&auto_labels));
     auto_labels.retain(|va| referenced.contains(va) || must_keep.contains(va));
     // Strip labels that the lookback decode in target_is_insn_interior places
     // inside an instruction. Direct branch targets and indirect-branch memory
     // operands skip that check in compute_auto_labels and land in must_keep,
     // so they can survive above.
-    let interior = insn_interior_labels(&base.with_labels(&auto_labels, base.dead_entries));
+    let interior = insn_interior_labels(&base.with_auto_labels(&auto_labels));
     auto_labels.retain(|va| !interior.contains(va));
 
     // Uncovered entries with no inbound branch reference get a `; dead` comment on
