@@ -4,15 +4,16 @@
 
 BITS 32
 
-; VxWorks symbol table entry macro: 16-byte struct (name_ptr, value, type_word, last).
+; VxWorks symbol table entry macro: 16-byte SYMBOL {next, name, value,
+; type << 16 | group}, with next 0 in the static standalone table.
 VXSYM_TEXT	equ 0x00050000
 VXSYM_DATA	equ 0x00070000
 VXSYM_BSS	equ 0x00090000
-%macro VXSYM 4
+%macro VXSYM 3
+	dd	0
 	dd	%1
 	dd	%2
 	dd	%3
-	dd	%4
 %endmacro
 
 ; SMV: Software Management Variable entry (24-byte struct)

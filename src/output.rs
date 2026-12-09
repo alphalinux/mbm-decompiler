@@ -563,12 +563,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             };
             let name_ptr_arg = sym_map.name_or_hex(entry.name_ptr);
             let value_name = sym_map.name_or_hex(entry.value);
-            let last_arg = sym_map.name_or_zero(entry.last_word);
-            writeln!(
-                out,
-                "\tVXSYM\t{name_ptr_arg}, {value_name}, {type_arg}, {last_arg}"
-            )
-            .unwrap();
+            writeln!(out, "\tVXSYM\t{name_ptr_arg}, {value_name}, {type_arg}").unwrap();
             off += 16;
             continue;
         }

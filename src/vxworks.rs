@@ -5,9 +5,10 @@
 //! scans for [name_ptr u32 LE][value u32 LE] pairs that use those VAs as the
 //! name pointer. The value is the function/data VA exported from that symbol.
 //!
-//! VxWorks symbol table entries have additional fields (group, type) after the
-//! first two words, but name+value are always at offsets 0 and 4, so a 4-byte-
-//! aligned scan finds every entry regardless of the true entry stride.
+//! An entry is a 16-byte VxWorks SYMBOL {next, name, value, type << 16 |
+//! group}. The scan keys on the name field and steps 4 bytes at a time, so
+//! it needs no table start; each entry starts at its `next` field, 4 bytes
+//! before the name.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -42,7 +43,6 @@ pub struct SymtabEntry {
     pub name_ptr: u32,
     pub value: u32,
     pub type_word: u32,
-    pub last_word: u32,
 }
 
 /// A Software Management Variable table entry (24-byte struct).
@@ -97,11 +97,13 @@ pub fn parse_symbol_table(fw: &Firmware) -> SymbolTable {
     let mut symbols: BTreeMap<u32, Symbol> = BTreeMap::new();
     let mut entries: BTreeMap<usize, SymtabEntry> = BTreeMap::new();
 
-    for off in (0..data.len().saturating_sub(15)).step_by(4) {
-        let [name_ptr, value, type_word, last_word] = read_dwords(data, off);
+    for off in (4..data.len().saturating_sub(11)).step_by(4) {
+        let [next, name_ptr, value, type_word] = read_dwords(data, off - 4);
 
+        // The standalone table is static, so no entry chains to another.
         if let Some(name) = name_strings.get(&name_ptr)
             && value != 0
+            && next == 0
         {
             let sym_type = (type_word >> 16) as u8;
             // Accept only recognized VxWorks symbol types. `value` gets no
@@ -119,14 +121,14 @@ pub fn parse_symbol_table(fw: &Firmware) -> SymbolTable {
                     sym_type,
                 },
             );
-            // by-offset map: every entry recorded (handles aliases).
+            // by-offset map, keyed by the entry's `next` field: every entry
+            // recorded (handles aliases).
             entries.insert(
-                off,
+                off - 4,
                 SymtabEntry {
                     name_ptr,
                     value,
                     type_word,
-                    last_word,
                 },
             );
         }
@@ -144,8 +146,8 @@ pub fn parse_symbol_table(fw: &Firmware) -> SymbolTable {
     // Plain identifier\0 strings (no leading '_') referenced by SMV entries.
     let mut plain_name_strings: HashMap<u32, String> = HashMap::new();
     for off in (0..data.len().saturating_sub(23)).step_by(4) {
-        // Skip if a VXSYM entry already starts here.
-        if entries.contains_key(&off) {
+        // Skip if a VXSYM entry's name field is here.
+        if off >= 4 && entries.contains_key(&(off - 4)) {
             continue;
         }
         let [name_ptr, getter, type_flags, validator, setter, initializer] = read_dwords(data, off);
