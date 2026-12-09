@@ -24,7 +24,7 @@ use discover::CodeMap;
 use firmware::Firmware;
 use labels::{
     collect_referenced_auto_labels, compute_auto_labels, insn_interior_labels,
-    referenced_auto_labels, shadowed_code_starts,
+    referenced_auto_labels,
 };
 use output::{OutputContext, build_asm_string, generate_output};
 use vxworks::SymbolTable;
@@ -240,7 +240,7 @@ fn finalize_labels(base: &OutputContext, uncovered_entries: &[u32]) -> String {
     let fw = base.fw;
     let code = base.code;
     // Recompute with the final code map: the padding fill_padding_gaps added
-    // lets shadowed_code_starts tile away bogus decodes inside padding, which
+    // lets CodeMap::shadowed tile away bogus decodes inside padding, which
     // would otherwise pass for branches and split instructions with must_keep
     // labels.
     let (mut auto_labels, must_keep) = compute_auto_labels(base);
@@ -262,7 +262,6 @@ fn finalize_labels(base: &OutputContext, uncovered_entries: &[u32]) -> String {
     // Skip entries whose offsets are "shadowed" (covered by an earlier instruction's
     // byte span in the emitter's linear pass) because adding a label there splits
     // the instruction into db bytes and causes cascading errors.
-    let shadowed = shadowed_code_starts(base);
     let mut dead_entries: HashSet<u32> = uncovered_entries
         .iter()
         .copied()
@@ -270,7 +269,7 @@ fn finalize_labels(base: &OutputContext, uncovered_entries: &[u32]) -> String {
             !auto_labels.contains(va)
                 && fw
                     .va_to_offset(*va)
-                    .is_some_and(|off| !shadowed.contains(&off))
+                    .is_some_and(|off| !base.code.shadowed.contains(&off))
         })
         .collect();
     auto_labels.extend(dead_entries.iter().copied());

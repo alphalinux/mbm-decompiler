@@ -56,31 +56,25 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     let auto = ctx.auto_labels;
     let mut refs: HashSet<u32> = HashSet::new();
 
+    // Code instructions: branch targets, VA immediates, absolute mem-refs.
     // Branch targets reach auto_labels without the interior checks; don't
     // count interior false positives as references.
-    let is_suppressed = |va| is_interior_target(ctx, va);
-
-    // Code instructions: branch targets, VA immediates, absolute mem-refs.
+    let is_fw_va = |v| ctx.fw.contains_va(v);
     for insn in ctx.code.insns.values() {
-        if let Some(t) = get_branch_target(insn)
-            && auto.contains(&t)
-            && !is_suppressed(t)
-        {
-            refs.insert(t);
-        }
-        if !is_bitop_reg_imm(insn)
-            && let Some(imm) = find_va_immediate(insn, |v| ctx.fw.contains_va(v))
-            && auto.contains(&imm)
-            && !is_suppressed(imm)
-        {
-            refs.insert(imm);
-        }
-        if let Some(mem) = find_absolute_mem_ref(insn, |v| ctx.fw.contains_va(v))
-            && auto.contains(&mem)
-            && !is_suppressed(mem)
-        {
-            refs.insert(mem);
-        }
+        let imm = (!is_bitop_reg_imm(insn))
+            .then(|| find_va_immediate(insn, is_fw_va))
+            .flatten();
+        let found = [
+            get_branch_target(insn),
+            imm,
+            find_absolute_mem_ref(insn, is_fw_va),
+        ];
+        refs.extend(
+            found
+                .into_iter()
+                .flatten()
+                .filter(|t| auto.contains(t) && !is_interior_target(ctx, *t)),
+        );
     }
 
     // Data words: every 4-byte-aligned offset that does not start an instruction.
@@ -94,27 +88,6 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     }
 
     refs
-}
-
-/// Set of code-offset starts that begin *inside* an earlier instruction's byte
-/// span: overlapping decodes produced when BFS followed a bogus branch into
-/// instruction interior (e.g. a `jecxz` decoded at the `0xe3` byte inside a
-/// `jmp rel32`). The emitter tiles each code run from its earliest start and
-/// skips interior bytes, so these shadowed starts are never emitted; any branch
-/// target or auto-label derived from them is bogus and would split a real
-/// instruction into `db` bytes. Computed by greedy left-to-right tiling, which
-/// matches the emitter's own walk within a code run.
-pub fn shadowed_code_starts(ctx: &OutputContext) -> HashSet<usize> {
-    let mut shadow = HashSet::new();
-    let mut end = 0usize;
-    for (&off, insn) in &ctx.code.insns {
-        if off < end {
-            shadow.insert(off);
-        } else {
-            end = off + insn.len();
-        }
-    }
-    shadow
 }
 
 /// True if the firmware content offset `t_off` falls inside a C-string.
@@ -154,9 +127,7 @@ fn target_is_insn_interior(ctx: &OutputContext, t_off: usize) -> bool {
             break;
         }
         if is_code[start] {
-            // `start` is an interior byte of a recognized instruction.
-            // Decoding from there gives garbage; skip this lookback distance
-            // (the loop will break when it reaches the instruction's start byte).
+            // Decoding from inside a recognized instruction gives garbage.
             continue;
         }
         // A decode from `start` that spans `t_off` counts only when the byte
@@ -182,15 +153,14 @@ fn target_is_insn_interior(ctx: &OutputContext, t_off: usize) -> bool {
 /// - direct branch/call targets
 /// - firmware VA immediates in non-branch instructions (push, mov, cmp, etc.)
 /// - firmware VA memory references [abs32]
-fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u32> {
-    let shadowed = shadowed_code_starts(ctx);
+fn collect_code_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u32> {
     let is_fw_va = |v| ctx.fw.contains_va(v);
     let mut targets = HashSet::new();
 
     for (&off, insn) in &ctx.code.insns {
         // Skip overlapping/shadowed starts: the emitter never emits them, so
         // their branch/immediate operands must not create labels.
-        if shadowed.contains(&off) {
+        if ctx.code.shadowed.contains(&off) {
             continue;
         }
 
@@ -253,6 +223,13 @@ fn is_interior_target(ctx: &OutputContext, va: u32) -> bool {
     })
 }
 
+/// True if `va` lands inside a recognized instruction.
+fn is_insn_interior_va(ctx: &OutputContext, va: u32) -> bool {
+    ctx.fw
+        .va_to_offset(va)
+        .is_some_and(|t_off| target_is_insn_interior(ctx, t_off))
+}
+
 /// Walk all data (non-code) 4-byte-aligned offsets; for each word that is a
 /// firmware VA not already in `sym_map`, insert it into `targets`. Covers
 /// function-pointer tables, vtable entries, and other data-embedded code refs.
@@ -275,22 +252,16 @@ fn collect_data_pointer_targets(
             if ctx.fw.contains_va(word) {
                 // Also suppress if the source bytes are inside a string literal
                 // (e.g. "%8s  \0" contains bytes 73 20 20 00 = VA 0x00202073).
-                let src_in_string = target_is_string_interior(ctx, off);
-                let suppress = src_in_string
-                    || ctx
-                        .fw
-                        .va_to_offset(word)
-                        .is_some_and(|t_off| target_is_insn_interior(ctx, t_off));
+                let suppress =
+                    target_is_string_interior(ctx, off) || is_insn_interior_va(ctx, word);
                 if !suppress && !sym_map.is_known_va(word) {
                     targets.insert(word);
                 }
-            } else {
+            } else if let Some(str_len) = cstring_len(content, off, 2, is_db_text_byte) {
                 // Not a firmware VA; skip cstring spans to avoid treating their
                 // printable bytes as pointer targets on subsequent 4-byte steps.
-                if let Some(str_len) = cstring_len(content, off, 2, is_db_text_byte) {
-                    off += (str_len + 3) & !3;
-                    continue;
-                }
+                off += (str_len + 3) & !3;
+                continue;
             }
         }
         off += 4;
@@ -302,7 +273,7 @@ fn collect_data_pointer_targets(
 /// from data regions. Ignores `ctx.auto_labels`.
 ///
 /// Returns `(labels, must_keep)` where `must_keep` is the subset of
-/// `collect_branch_targets` results (branch/call targets, VA immediates,
+/// `collect_code_targets` results (branch/call targets, VA immediates,
 /// absolute memory references) that must never be pruned, even if they
 /// appear unreferenced. A branch target can become unreferenced
 /// when a label falls inside its source instruction (splitting it into db
@@ -310,8 +281,8 @@ fn collect_data_pointer_targets(
 /// be defined so NASM resolves it without emitting an R_386_PC8 relocation.
 pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) {
     let bootstrap_map = ctx.without_labels().symbol_map();
-    let branch_targets = collect_branch_targets(ctx, &bootstrap_map);
-    let mut labels = branch_targets.clone();
+    let code_targets = collect_code_targets(ctx, &bootstrap_map);
+    let mut labels = code_targets.clone();
     collect_data_pointer_targets(ctx, &bootstrap_map, &mut labels);
 
     // Remove labels at any interior byte of VXSYM (16-byte) and SMV (24-byte)
@@ -319,8 +290,8 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) 
     // entry, not just field boundaries; any interior label blocks the macro
     // emitter.
     //
-    // Also remove labels at the START of an entry that were not also direct
-    // branch/call targets. These arise when a data-pointer scan added the VA,
+    // Also remove labels at the START of an entry that collect_code_targets
+    // did not find. These arise when a data-pointer scan added the VA,
     // but the data word that pointed here is consumed by the VXSYM/SMV macro
     // emitter; the resulting `dd L_0x...` reference never appears in the output,
     // leaving the auto-label orphaned.
@@ -328,7 +299,7 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) 
         .chain(ctx.symtab.smv_entries.keys().map(|&o| (o, 24)));
     for (entry_off, size) in entries {
         let start_va = ctx.fw.offset_to_va(entry_off);
-        if !branch_targets.contains(&start_va) {
+        if !code_targets.contains(&start_va) {
             labels.remove(&start_va);
         }
         for delta in 1..size {
@@ -337,28 +308,30 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) 
     }
 
     // Remove labels that fall inside (not at the start of) a code instruction,
-    // unless they are also direct branch targets.
+    // unless collect_code_targets found them (branch targets, VA immediates,
+    // absolute memory references).
     //
     // A label at instruction_offset+1..+len-1 splits the instruction into
     // individual db bytes, preventing branch-target operands from being emitted
     // symbolically, which causes those targets to look unreferenced in the
     // pruning pass and be incorrectly pruned.
     //
-    // Branch targets are exempted: if a VA is simultaneously inside some
-    // instruction span AND the target of a direct branch, the label must be
-    // kept. Such contradictions arise when BFS disassembles string constants
-    // (e.g. symbol-table entries typed as TEXT) and produces overlapping fake
-    // instruction boundaries; removing the branch target would leave `je short
-    // 0x0011ebc1` (bare hex) in the output, which NASM/ld cannot relocate.
+    // Code targets are exempted: if a VA is simultaneously inside some
+    // instruction span AND a code target, the label must be kept. Such
+    // contradictions arise when BFS disassembles string constants (e.g.
+    // symbol-table entries typed as TEXT) and produces overlapping fake
+    // instruction boundaries; removing the branch target would leave
+    // `je short 0x0011ebc1` (bare hex) in the output, which NASM/ld cannot
+    // relocate.
     for off in ctx.code.interior_offsets() {
         let va = ctx.fw.offset_to_va(off);
-        if !branch_targets.contains(&va) {
+        if !code_targets.contains(&va) {
             labels.remove(&va);
         }
     }
 
-    // The must-keep set: branch targets that survived all pruning passes above.
-    let must_keep: HashSet<u32> = branch_targets.intersection(&labels).copied().collect();
+    // The must-keep set: code targets that survived all pruning passes above.
+    let must_keep: HashSet<u32> = code_targets.intersection(&labels).copied().collect();
 
     (labels, must_keep)
 }
@@ -373,10 +346,6 @@ pub fn insn_interior_labels(ctx: &OutputContext) -> HashSet<u32> {
     ctx.auto_labels
         .iter()
         .copied()
-        .filter(|&va| {
-            ctx.fw
-                .va_to_offset(va)
-                .is_some_and(|t_off| target_is_insn_interior(ctx, t_off))
-        })
+        .filter(|&va| is_insn_interior_va(ctx, va))
         .collect()
 }

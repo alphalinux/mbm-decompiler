@@ -686,6 +686,14 @@ pub struct CodeMap {
     pub insns: BTreeMap<usize, Instruction>,
     /// True for every byte of every instruction, start or interior.
     pub is_code: Vec<bool>,
+    /// Instruction starts inside an earlier instruction's bytes: overlapping
+    /// decodes produced when BFS followed a bogus branch into an
+    /// instruction (e.g. a `jecxz` decoded at the `0xe3` byte inside a `jmp
+    /// rel32`). The emitter tiles each code run greedily from its earliest
+    /// start and skips interior bytes, so these starts are never emitted;
+    /// any branch target or auto-label derived from them is bogus and would
+    /// split a real instruction into `db` bytes.
+    pub shadowed: HashSet<usize>,
 }
 
 impl CodeMap {
@@ -699,10 +707,21 @@ impl CodeMap {
             .filter_map(|&off| Some((off, fw.decode_at(off, bit16_offsets)?)))
             .collect();
         let mut is_code = vec![false; fw.content.len()];
+        let mut shadowed = HashSet::new();
+        let mut end = 0;
         for (&off, insn) in &insns {
             is_code[off..off + insn.len()].fill(true);
+            if off < end {
+                shadowed.insert(off);
+            } else {
+                end = off + insn.len();
+            }
         }
-        Self { insns, is_code }
+        Self {
+            insns,
+            is_code,
+            shadowed,
+        }
     }
 
     /// The offsets of every byte after the first of each instruction.

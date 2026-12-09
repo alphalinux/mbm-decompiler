@@ -952,7 +952,7 @@ impl RowSite<'_> {
     /// whose base address is not dword-aligned (e.g. `jmp dword [reg*4 +
     /// base]` where base & 3 != 0). collect_data_pointer_targets only
     /// scans dword-aligned offsets, so the entries are missed; however
-    /// collect_branch_targets walks the table from its actual base offset
+    /// collect_code_targets walks the table from its actual base offset
     /// and adds the targets to auto_labels. Emit as `dd L_0x...` so the
     /// label has a reference.
     fn misaligned_pointer(&self) -> Option<DataRow> {
