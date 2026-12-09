@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Output generation: firmware.nasm, firmware.lds, Makefile.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
@@ -18,8 +18,8 @@ use crate::firmware::{
 use crate::format::{SymbolMap, escape_for_nasm, format_instruction, label_for_va, sanitize_sym};
 use crate::vxworks::{SYM_TYPE_BSS, SymbolTable};
 use crate::x86::{
-    decode_insn_bits, find_absolute_mem_ref, find_va_immediate, get_branch_target,
-    is_bitop_reg_imm, is_branch, is_call, is_conditional_branch, nasm_re_encodes_identically,
+    find_absolute_mem_ref, find_va_immediate, get_branch_target, is_bitop_reg_imm, is_branch,
+    is_call, is_conditional_branch, nasm_re_encodes_identically,
 };
 
 /// Fixed head of firmware.nasm: the file comment and the table macros.
@@ -63,9 +63,7 @@ impl<'a> OutputContext<'a> {
 
     /// Each code offset with its decoded instruction, in offset order.
     fn code_insns(&self) -> impl Iterator<Item = (usize, iced_x86::Instruction)> + '_ {
-        self.code_offsets
-            .iter()
-            .filter_map(|&off| Some((off, self.fw.decode_at(off, self.bit16_code_offsets)?)))
+        self.code.insns.iter().map(|(&off, &insn)| (off, insn))
     }
 }
 
@@ -226,7 +224,6 @@ fn nop_jmp_len(bytes: &[u8]) -> Option<usize> {
 fn byte_run_len(
     ctx: &OutputContext,
     sym_map: &SymbolMap,
-    insn_map: &BTreeMap<usize, usize>,
     off: usize,
     stop: impl Fn(usize) -> bool,
 ) -> usize {
@@ -235,7 +232,7 @@ fn byte_run_len(
     1 + (off + 1..content.len())
         .take_while(|&next| {
             content[next] == byte
-                && !insn_map.contains_key(&next)
+                && !ctx.code.insns.contains_key(&next)
                 && !sym_map.is_known_va(ctx.fw.offset_to_va(next))
                 && ctx.annotations.comment(ctx.fw.offset_to_va(next)).is_none()
                 && !ctx.symtab.entries.contains_key(&next)
@@ -328,7 +325,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out).unwrap();
 
     // Build the instruction-length map for code offsets.
-    let insn_map = &ctx.code.insn_map;
+    let insns = &ctx.code.insns;
     let (fpu_f64_addrs, fpu_f32_addrs) = collect_fpu_float_targets(ctx);
 
     let content = &ctx.fw.content;
@@ -415,7 +412,8 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         }
         emit_label(&mut out, ctx, &sym_map, va);
 
-        if let Some(&insn_len) = insn_map.get(&off) {
+        if let Some(&insn) = insns.get(&off) {
+            let insn_len = insn.len();
             last_was_code = true;
             last_row = Row::Other;
             let bits = bits_for(off, ctx.bit16_code_offsets);
@@ -430,7 +428,6 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 .is_none()
             {
                 let slice = &content[off..off + insn_len];
-                let insn = decode_insn_bits(slice, va, bits);
                 // LEA ESI alignment NOPs: emit via NOPn macro. padding_nop_len also
                 // matches 0x90 and jmp-over-NOP runs, which stay as they are.
                 if slice[0] == 0x8d && padding_nop_len(slice) == insn_len {
@@ -448,7 +445,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         sym_map.is_known_va(va) && !ctx.dead_entries.contains(&va)
                     });
                     if !has_live_label_inside
-                        && (off + 2..off + total).all(|o| insn_map.contains_key(&o))
+                        && (off + 2..off + total).all(|o| insns.contains_key(&o))
                     {
                         writeln!(out, "\tNOP_JMP {}", total - 2).unwrap();
                         off += total;
@@ -713,7 +710,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         // flag implies) to avoid false positives.
         if current_sym_has_vc_sentinel
             && row_fits(16)
-            && ![4, 8, 12].iter().any(|k| insn_map.contains_key(&(off + k)))
+            && ![4, 8, 12].iter().any(|k| insns.contains_key(&(off + k)))
         {
             let d: [u32; 4] = read_dwords(content, off);
             if d.iter().all(|&w| w == 0xffffffff || w < 0x1000) {
@@ -1161,7 +1158,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 && ctx.fw.contains_va(read_u32_le(content, off)))
             && !dword_fits_dd(off, ctx, &sym_map)
         {
-            let z = byte_run_len(ctx, &sym_map, insn_map, off, |_| false);
+            let z = byte_run_len(ctx, &sym_map, off, |_| false);
             if z == 1 {
                 writeln!(out, "\tnop").unwrap();
             } else {
@@ -1263,7 +1260,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             if !base.is_multiple_of(4) || base + 12 > len {
                 return None;
             }
-            if insn_map.contains_key(&(base + 4)) || insn_map.contains_key(&(base + 8)) {
+            if insns.contains_key(&(base + 4)) || insns.contains_key(&(base + 8)) {
                 return None;
             }
             Some((
@@ -1310,7 +1307,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
         // Zero-padding run: compress N consecutive 0x00 bytes to `times N db 0x00`.
         if content[off] == 0x00 {
-            let z = byte_run_len(ctx, &sym_map, insn_map, off, |next| {
+            let z = byte_run_len(ctx, &sym_map, off, |next| {
                 // Stop before FPU float constant targets and 4-byte-aligned
                 // firmware VA pointers; their low bytes may be 0x00 but they
                 // are not part of a zero-padding run.
@@ -1369,7 +1366,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 let next_va = ctx.fw.offset_to_va(next_off);
                 // Don't eat bytes that qualify as a dd word or start a NOP pattern.
                 let nl = padding_nop_len(&content[next_off..len.min(next_off + 7)]);
-                insn_map.contains_key(&next_off)
+                insns.contains_key(&next_off)
                     || sym_map.is_known_va(next_va)
                     || ctx.annotations.comment(next_va).is_some()
                     || ctx.symtab.entries.contains_key(&next_off)
@@ -1878,9 +1875,8 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) 
     // (e.g. symbol-table entries typed as TEXT) and produces overlapping fake
     // instruction boundaries; removing the branch target would leave `je short
     // 0x0011ebc1` (bare hex) in the output, which NASM/ld cannot relocate.
-    let insn_map = &ctx.code.insn_map;
-    for (&off, &len) in insn_map {
-        for delta in 1..len {
+    for (&off, insn) in &ctx.code.insns {
+        for delta in 1..insn.len() {
             let va = ctx.fw.offset_to_va(off + delta);
             if !branch_targets.contains(&va) {
                 labels.remove(&va);

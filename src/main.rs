@@ -179,7 +179,7 @@ fn main() -> Result<()> {
     println!("Code offsets discovered: {}", code_offsets.len());
 
     let code = CodeMap::new(&fw, &code_offsets, &bit16_code_offsets);
-    let data_bytes = fw.content.len() - code.insn_map.values().sum::<usize>();
+    let data_bytes = code.is_code.iter().filter(|&&c| !c).count();
     println!(
         "Data / uncovered bytes: {}  ({:.1}%)",
         data_bytes,
@@ -263,8 +263,8 @@ fn main() -> Result<()> {
     // Step 2: drop interior labels with no symbolic reference; a must_keep
     // one is reachable only from dead or raw-byte code.
     let mut changed = false;
-    for (&off, &len) in &code.insn_map {
-        for delta in 1..len {
+    for (&off, insn) in &code.insns {
+        for delta in 1..insn.len() {
             let va = fw.offset_to_va(off + delta);
             if !sym_refs.contains(&va) && auto_labels.remove(&va) {
                 changed = true;

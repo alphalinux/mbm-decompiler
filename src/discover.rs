@@ -679,11 +679,11 @@ pub fn jump_table_entries(
         .take_while(move |&t| fw.contains_va(t) && t < text_end_va)
 }
 
-/// The instructions at a set of code offsets: each one's length, and the
-/// bytes they cover.
+/// The instructions at a set of code offsets, decoded, and the bytes they
+/// cover.
 pub struct CodeMap {
-    /// Content offset of each instruction → its length.
-    pub insn_map: BTreeMap<usize, usize>,
+    /// Content offset of each instruction → the instruction.
+    pub insns: BTreeMap<usize, Instruction>,
     /// True for every byte of every instruction, start or interior.
     pub is_code: Vec<bool>,
 }
@@ -694,14 +694,14 @@ impl CodeMap {
         code_offsets: &BTreeSet<usize>,
         bit16_offsets: &BTreeSet<usize>,
     ) -> Self {
-        let insn_map: BTreeMap<usize, usize> = code_offsets
+        let insns: BTreeMap<usize, Instruction> = code_offsets
             .iter()
-            .filter_map(|&off| Some((off, fw.decode_at(off, bit16_offsets)?.len())))
+            .filter_map(|&off| Some((off, fw.decode_at(off, bit16_offsets)?)))
             .collect();
         let mut is_code = vec![false; fw.content.len()];
-        for (&off, &len) in &insn_map {
-            is_code[off..off + len].fill(true);
+        for (&off, insn) in &insns {
+            is_code[off..off + insn.len()].fill(true);
         }
-        Self { insn_map, is_code }
+        Self { insns, is_code }
     }
 }
