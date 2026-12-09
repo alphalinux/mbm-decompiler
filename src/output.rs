@@ -515,6 +515,16 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // row immediately before this one.
             let prev_row = std::mem::replace(&mut last_row, Row::Other);
 
+            // A dword-aligned row of `n` bytes fits at `off` with no label inside
+            // it, or, for rows that define their interior labels with equs, no
+            // named label.
+            let row_fits = |n: usize| {
+                off.is_multiple_of(4) && off + n <= len && !has_label_inside(off, n, ctx, &sym_map)
+            };
+            let row_fits_named = |n: usize| {
+                off.is_multiple_of(4) && off + n <= len && !has_named_label_inside(off, n, ctx)
+            };
+
             // SMV entry: 24-byte software management variable record.
             if let Some(entry) = ctx.symtab.smv_entries.get(&off)
                 && off + 24 <= len
@@ -581,11 +591,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // divides (this_va - base_va) into a byte count or a power-of-two row
             // size of at least 4, emit a NASM expression instead of a raw literal
             // so the size stays live.
-            if va == current_sym_start_va
-                && off.is_multiple_of(4)
-                && off + 4 <= len
-                && !has_label_inside(off, 4, ctx, &sym_map)
-            {
+            if va == current_sym_start_va && row_fits(4) {
                 let word = read_u32_le(content, off);
                 let size_expr = ["Size", "Cnt", "Count", "Len", "Length", "Num"]
                     .iter()
@@ -629,14 +635,11 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // Only applies when the VA is actually labeled; unlabeled VA-shaped values
             // (e.g. instruction-interior targets suppressed by collect_data_pointer_targets)
             // are not real pointers and should not block cstring emission.
-            let looks_like_ptr = off.is_multiple_of(4)
-                && off + 4 <= len
-                && !has_label_inside(off, 4, ctx, &sym_map)
-                && {
-                    let w = read_u32_le(content, off);
-                    ctx.fw.contains_va(w)
-                        && (sym_map.auto_labels.contains(&w) || ctx.symtab.symbols.contains_key(&w))
-                };
+            let looks_like_ptr = row_fits(4) && {
+                let w = read_u32_le(content, off);
+                ctx.fw.contains_va(w)
+                    && (sym_map.auto_labels.contains(&w) || ctx.symtab.symbols.contains_key(&w))
+            };
             // Struct-table symbols use fixed-width macro rows; bytes that look
             // like short strings are field values, not embedded string literals.
             let in_struct_table = off.is_multiple_of(4)
@@ -733,11 +736,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             }
 
             // EMU387_ENTRY: 4-dword row of the emu387 instruction emulator dispatch table.
-            if off.is_multiple_of(4)
-                && off + 16 <= len
-                && !has_named_label_inside(off, 16, ctx)
-                && is_emu387_entry(ctx.fw, off)
-            {
+            if row_fits_named(16) && is_emu387_entry(ctx.fw, off) {
                 let d: [u32; 4] = read_dwords(content, off);
                 emit_inner_label_equs(&mut out, &sym_map, ctx.fw.offset_to_va(off), 16);
                 let mnemonic = sym_map.name_or_hex(d[0]);
@@ -755,8 +754,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // CTYPE_ENTRY: 3-dword row of the __ctype parameter-type dispatch table.
             // Layout: {descriptor_ptr, type_id, proc_func}
             // d[0] → firmware VA (descriptor); d[2] → named proc_* handler function.
-            if off.is_multiple_of(4) && off + 12 <= len && !has_label_inside(off, 12, ctx, &sym_map)
-            {
+            if row_fits(12) {
                 let d: [u32; 3] = read_dwords(content, off);
                 let d2_name = sym_map.name_for(d[2]);
                 let is_ctype_entry = ctx.fw.contains_va(d[0])
@@ -778,7 +776,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
             // PPP_ENTRY: 6-dword struct protent row {protocol_id, init, input, protrej, printpkt, name_ptr}.
             // d[0] → protocol_id (0 < x < 0x10000); d[1..4] → named TEXT handlers; d[5] → name string VA.
-            if off.is_multiple_of(4) && off + 24 <= len && !has_named_label_inside(off, 24, ctx) {
+            if row_fits_named(24) {
                 let d: [u32; 6] = read_dwords(content, off);
                 let is_ppp_entry = d[0] > 0
                     && d[0] < 0x10000
@@ -805,8 +803,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // CMD_ENTRY: 6-dword CLI command table row {name_ptr, access_flags, cmd, usg, help, extra}.
             // d[2] → cmd_* handler; d[3] → usg_* usage string; d[4] → help_* help handler.
             // These rows emit no interior equs, so reject any label inside.
-            if off.is_multiple_of(4) && off + 24 <= len && !has_label_inside(off, 24, ctx, &sym_map)
-            {
+            if row_fits(24) {
                 let d: [u32; 6] = read_dwords(content, off);
                 let n2 = sym_map.name_for(d[2]);
                 let n3 = sym_map.name_for(d[3]);
@@ -836,8 +833,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // CMD_GROUP: 6-dword CLI command group table row {name_ptr, flags, usg, subtable_ptr, d4, d5}.
             // d[2] → usg_* usage string; d[3] → pointer to CMD_ENTRY subtable.
             // These rows emit no interior equs, so reject any label inside.
-            if off.is_multiple_of(4) && off + 24 <= len && !has_label_inside(off, 24, ctx, &sym_map)
-            {
+            if row_fits(24) {
                 let d: [u32; 6] = read_dwords(content, off);
                 let n2 = sym_map.name_for(d[2]);
                 let is_cmd_group = ctx.fw.contains_va(d[0])
@@ -865,11 +861,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // Only emit within _vt$* symbol regions where d[1] is a named function and
             // d[0] is a small offset (<0x10000); this covers both zero and non-zero vbase
             // adjustments used by multiple-inheritance vtables.
-            if current_sym_name.starts_with("_vt$")
-                && off.is_multiple_of(4)
-                && off + 8 <= len
-                && !has_label_inside(off, 8, ctx, &sym_map)
-            {
+            if current_sym_name.starts_with("_vt$") && row_fits(8) {
                 let d0 = read_u32_le(content, off);
                 let d1 = read_u32_le(content, off + 4);
                 if d0 < 0x10000
@@ -883,12 +875,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
             // FRU_SENTINEL: {0, code} terminator after the last FRU_ENTRY, with
             // 0 < code < 0x10000.
-            if prev_row == Row::Fru
-                && current_sym_name.starts_with("FRUS_")
-                && off.is_multiple_of(4)
-                && off + 8 <= len
-                && !has_label_inside(off, 8, ctx, &sym_map)
-            {
+            if prev_row == Row::Fru && current_sym_name.starts_with("FRUS_") && row_fits(8) {
                 let d0 = read_u32_le(content, off);
                 let d1 = read_u32_le(content, off + 4);
                 if d0 == 0 && d1 > 0 && d1 < 0x10000 {
@@ -900,11 +887,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
             // FRU_ENTRY: 2-dword FRU descriptor table row {name_ptr, fru_code}.
             // Only emit within FRUS_* symbol regions.
-            if current_sym_name.starts_with("FRUS_")
-                && off.is_multiple_of(4)
-                && off + 8 <= len
-                && !has_label_inside(off, 8, ctx, &sym_map)
-            {
+            if current_sym_name.starts_with("FRUS_") && row_fits(8) {
                 let d0 = read_u32_le(content, off);
                 let d1 = read_u32_le(content, off + 4);
                 if ctx.fw.contains_va(d0) && d1 < 0x10000 {
@@ -919,11 +902,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // PMUS_ENTRY: 3-dword pmus command table row {command_code, handler, reserved}.
             // Only emit within pmuscmdtbl: d[0] is a large command code, d[1] is a named handler,
             // d[2] is reserved (0). Interior auto-labels in d[0] (split db bytes) use equ offsets.
-            if current_sym_name == "pmuscmdtbl"
-                && off.is_multiple_of(4)
-                && off + 12 <= len
-                && !has_named_label_inside(off, 12, ctx)
-            {
+            if current_sym_name == "pmuscmdtbl" && row_fits_named(12) {
                 let d: [u32; 3] = read_dwords(content, off);
                 if d[0] > 0x10000 && ctx.symtab.symbols.contains_key(&d[1]) && d[2] == 0 {
                     let base_va = ctx.fw.offset_to_va(off);
@@ -938,7 +917,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // SDR_ENTRY / SDR_ENTRY_RAW: 32-byte Sdrr records.
             // Known named types (valid printable name): → SDR_ENTRY.
             // Known unnamed types (raw dword + 12 zero bytes): → SDR_ENTRY_RAW.
-            if off.is_multiple_of(4) && off + 32 <= len && !has_named_label_inside(off, 32, ctx) {
+            if row_fits_named(32) {
                 let magic = read_u32_le(content, off);
                 if matches!(magic, 0x11015aa5 | 0x12015aa5 | 0xc0015aa5) {
                     let d1 = read_u32_le(content, off + 4);
@@ -966,7 +945,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
             // LM80_ENTRY: 64-byte Sdrr full-sensor record (magic 0x01015aa5).
             // Layout: dd magic; dd d1..d11; 16-byte null-padded name.
-            if off.is_multiple_of(4) && off + 64 <= len && !has_named_label_inside(off, 64, ctx) {
+            if row_fits_named(64) {
                 let magic = read_u32_le(content, off);
                 if magic == 0x01015aa5 {
                     let name_field = &content[off + 48..off + 64];
@@ -985,11 +964,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
             // FL_DIR_ENTRY: 32-byte flash partition descriptor in flDirLayout.
             // Layout: dd base_offset; 20B null-padded name; dd type; dd size_mask.
-            if current_sym_name == "flDirLayout"
-                && off.is_multiple_of(4)
-                && off + 32 <= len
-                && !has_named_label_inside(off, 32, ctx)
-            {
+            if current_sym_name == "flDirLayout" && row_fits_named(32) {
                 let base_offset = read_u32_le(content, off);
                 let name_field = &content[off + 4..off + 24];
                 if let Some(name) = padded_name(name_field, |b| (0x21..=0x7e).contains(&b))
@@ -1007,11 +982,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             }
 
             // DIAG_ENTRY: 5-dword diagnostic table row {group, id, func, period, enabled}.
-            if current_sym_name == "diagtbl"
-                && off.is_multiple_of(4)
-                && off + 20 <= len
-                && !has_named_label_inside(off, 20, ctx)
-            {
+            if current_sym_name == "diagtbl" && row_fits_named(20) {
                 let d: [u32; 5] = read_dwords(content, off);
                 if ctx.fw.contains_va(d[2]) && d[0] < 0x10000 && d[1] < 0x10000 && d[4] <= 1 {
                     // Interior auto-labels (e.g. code that reads individual fields) can't be
@@ -1032,11 +1003,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             }
 
             // DISPATCH_ENTRY: 2-dword dispatch row {group_id, handler}.
-            if current_sym_name == "dumppkt_group_dispatch_tbl"
-                && off.is_multiple_of(4)
-                && off + 8 <= len
-                && !has_named_label_inside(off, 8, ctx)
-            {
+            if current_sym_name == "dumppkt_group_dispatch_tbl" && row_fits_named(8) {
                 let d: [u32; 2] = read_dwords(content, off);
                 if d[0] < 0x100 && ctx.fw.contains_va(d[1]) {
                     let base_va = ctx.fw.offset_to_va(off);
@@ -1049,11 +1016,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             }
 
             // DBELEMENT_ENTRY: 5-dword element lookup row {id, f2, f3, f4, handler}.
-            if current_sym_name == "dbElementLkup"
-                && off.is_multiple_of(4)
-                && off + 20 <= len
-                && !has_named_label_inside(off, 20, ctx)
-            {
+            if current_sym_name == "dbElementLkup" && row_fits_named(20) {
                 let d: [u32; 5] = read_dwords(content, off);
                 if d[0] <= 0x20 && d[1] <= 4 && d[2] <= 1 && d[3] <= 2 && ctx.fw.contains_va(d[4]) {
                     let base_va = ctx.fw.offset_to_va(off);
@@ -1071,11 +1034,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             }
 
             // PCO_CMD_ENTRY / PCO_CMD_SENTINEL: 3-dword PCO command table row or terminator.
-            if current_sym_name == "PcoCmdTbl"
-                && off.is_multiple_of(4)
-                && off + 12 <= len
-                && !has_named_label_inside(off, 12, ctx)
-            {
+            if current_sym_name == "PcoCmdTbl" && row_fits_named(12) {
                 let d: [u32; 3] = read_dwords(content, off);
                 if d[0] == 0 && d[1] == 0 && d[2] == 0 {
                     writeln!(out, "\tPCO_CMD_SENTINEL").unwrap();
@@ -1093,11 +1052,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             }
 
             // OCP_ENTRY: 3-dword OCP type dispatch row {type_code, 0, handler}.
-            if current_sym_name == "ocp_initialized"
-                && off.is_multiple_of(4)
-                && off + 12 <= len
-                && !has_named_label_inside(off, 12, ctx)
-            {
+            if current_sym_name == "ocp_initialized" && row_fits_named(12) {
                 let d: [u32; 3] = read_dwords(content, off);
                 if d[0] >> 24 == 0x02 && d[1] == 0 && ctx.fw.contains_va(d[2]) {
                     let base_va = ctx.fw.offset_to_va(off);
@@ -1111,11 +1066,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             }
 
             // STAT_ENTRY: 4-dword statistics table row {0, name_ptr, stat_code, 0}.
-            if current_sym_name == "statTbl"
-                && off.is_multiple_of(4)
-                && off + 16 <= len
-                && !has_named_label_inside(off, 16, ctx)
-            {
+            if current_sym_name == "statTbl" && row_fits_named(16) {
                 let d: [u32; 4] = read_dwords(content, off);
                 if d[0] == 0 && ctx.fw.contains_va(d[1]) && d[2] != 0 && d[3] == 0 {
                     let base_va = ctx.fw.offset_to_va(off);
@@ -1133,9 +1084,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
             // MBM_ENTRY: 6-dword MBM parameter row {id, enabled, type, value, d4, d5}.
             if (current_sym_name == "mbm_table" || current_sym_name == "blank_table")
-                && off.is_multiple_of(4)
-                && off + 24 <= len
-                && !has_named_label_inside(off, 24, ctx)
+                && row_fits_named(24)
             {
                 let d: [u32; 6] = read_dwords(content, off);
                 if d[0] < 0x10000 {
@@ -1154,11 +1103,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
             // DIAG_PARAM: 13-dword diag_param_labels row {group, id, name, count, params[0..7], link}.
             // DIAG_PARAM takes the first count params; trailing param slots must be zero.
-            if current_sym_name == "diag_param_labels"
-                && off.is_multiple_of(4)
-                && off + 52 <= len
-                && !has_named_label_inside(off, 52, ctx)
-            {
+            if current_sym_name == "diag_param_labels" && row_fits_named(52) {
                 let d: [u32; 13] = read_dwords(content, off);
                 let count = d[3] as usize;
                 if d[0] < 0x10000
@@ -1183,11 +1128,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             }
 
             // DIAG_PARAM_DEFAULT: catch-all entry: group=id=count=link=0, all 8 param slots identical.
-            if current_sym_name == "diag_param_labels"
-                && off.is_multiple_of(4)
-                && off + 52 <= len
-                && !has_named_label_inside(off, 52, ctx)
-            {
+            if current_sym_name == "diag_param_labels" && row_fits_named(52) {
                 let d: [u32; 13] = read_dwords(content, off);
                 if d[0] == 0
                     && d[1] == 0
@@ -1285,10 +1226,8 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 _ => None,
             };
             if let Some((name, size)) = sentinel
-                && off.is_multiple_of(4)
-                && off + size <= len
+                && row_fits(size)
                 && content[off..off + size].iter().all(|&b| b == 0)
-                && !has_label_inside(off, size, ctx, &sym_map)
             {
                 writeln!(out, "\t{name}").unwrap();
                 off += size;
