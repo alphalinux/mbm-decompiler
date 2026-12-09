@@ -70,22 +70,37 @@ impl<'a> OutputContext<'a> {
         }
     }
 
-    pub fn symbol_map<'b>(&self, auto_labels: &'b HashSet<u32>) -> SymbolMap<'b>
-    where
-        'a: 'b,
-    {
+    /// The names this context gives to VAs, its auto-labels included.
+    pub fn symbol_map(&self) -> SymbolMap<'a> {
         SymbolMap {
             by_va: &self.symtab.symbols,
             labels: &self.annotations.labels,
-            auto_labels,
+            auto_labels: self.auto_labels,
             name_strings: &self.symtab.name_strings,
             plain_name_strings: &self.symtab.plain_name_strings,
         }
     }
 
-    /// Each code offset with its decoded instruction, in offset order.
-    pub fn code_insns(&self) -> impl Iterator<Item = (usize, iced_x86::Instruction)> + '_ {
-        self.code.insns.iter().map(|(&off, &insn)| (off, insn))
+    /// This context without auto-labels or dead entries.
+    pub fn without_labels(&self) -> Self {
+        Self {
+            auto_labels: &NO_LABELS,
+            dead_entries: &NO_LABELS,
+            ..*self
+        }
+    }
+
+    /// This context with `auto_labels` and `dead_entries`.
+    pub fn with_labels(
+        &self,
+        auto_labels: &'a HashSet<u32>,
+        dead_entries: &'a HashSet<u32>,
+    ) -> Self {
+        Self {
+            auto_labels,
+            dead_entries,
+            ..*self
+        }
     }
 }
 
@@ -197,7 +212,7 @@ clean:
 /// that have no label.
 fn emit_raw_with_syms(
     slice: &[u8],
-    insn: &iced_x86::Instruction,
+    insn: &Instruction,
     sym: &SymbolMap,
     comment: &str,
     out: &mut String,
@@ -1162,7 +1177,7 @@ enum Row {
 pub fn build_asm_string(ctx: &OutputContext) -> String {
     let mut out = String::with_capacity(64 * 1024 * 1024);
 
-    let sym_map = ctx.symbol_map(ctx.auto_labels);
+    let sym_map = ctx.symbol_map();
 
     let callers = collect_callers(ctx);
 
@@ -1379,11 +1394,11 @@ fn emit_label(out: &mut String, ctx: &OutputContext, sym_map: &SymbolMap, va: u3
 fn collect_fpu_float_targets(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) {
     let mut f64_addrs = HashSet::new();
     let mut f32_addrs = HashSet::new();
-    for (_, insn) in ctx.code_insns() {
+    for insn in ctx.code.insns.values() {
         if insn.mnemonic() != iced_x86::Mnemonic::Fld {
             continue;
         }
-        let Some(mem_va) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v)) else {
+        let Some(mem_va) = find_absolute_mem_ref(insn, |v| ctx.fw.contains_va(v)) else {
             continue;
         };
         match insn.memory_size() {
@@ -1555,9 +1570,9 @@ fn lea_nop_len(bytes: &[u8]) -> Option<usize> {
 /// Used to emit `; xref:` cross-reference comments at function labels.
 fn collect_callers(ctx: &OutputContext) -> HashMap<u32, Vec<u32>> {
     let mut callers: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (off, insn) in ctx.code_insns() {
-        if is_call(&insn)
-            && let Some(target) = get_branch_target(&insn)
+    for (&off, insn) in &ctx.code.insns {
+        if is_call(insn)
+            && let Some(target) = get_branch_target(insn)
             && ctx.fw.contains_va(target)
         {
             callers

@@ -247,19 +247,14 @@ fn finalize_labels(base: &OutputContext, uncovered_entries: &[u32]) -> String {
     // A fast structural scan (no string building) finds which labels are
     // referenced. It reports candidate targets filtered by membership in
     // auto_labels, so one pass is a fixed point.
-    let referenced = collect_referenced_auto_labels(&OutputContext {
-        auto_labels: &auto_labels,
-        ..*base
-    });
+    let referenced =
+        collect_referenced_auto_labels(&base.with_labels(&auto_labels, base.dead_entries));
     auto_labels.retain(|va| referenced.contains(va) || must_keep.contains(va));
     // Strip labels that the lookback decode in target_is_insn_interior places
     // inside an instruction. Direct branch targets and indirect-branch memory
     // operands skip that check in compute_auto_labels and land in must_keep,
     // so they can survive above.
-    let interior = insn_interior_labels(&OutputContext {
-        auto_labels: &auto_labels,
-        ..*base
-    });
+    let interior = insn_interior_labels(&base.with_labels(&auto_labels, base.dead_entries));
     auto_labels.retain(|va| !interior.contains(va));
 
     // Uncovered entries with no inbound branch reference get a `; dead` comment on
@@ -293,11 +288,7 @@ fn finalize_labels(base: &OutputContext, uncovered_entries: &[u32]) -> String {
     //  3. Boundary labels with no symbolic reference → annotate "; dead".
 
     // Step 1: find the labels the first pass references.
-    let first_asm = build_asm_string(&OutputContext {
-        auto_labels: &auto_labels,
-        dead_entries: &dead_entries,
-        ..*base
-    });
+    let first_asm = build_asm_string(&base.with_labels(&auto_labels, &dead_entries));
     let sym_refs = referenced_auto_labels(&first_asm);
 
     // Step 2: drop interior labels with no symbolic reference; a must_keep
@@ -322,11 +313,7 @@ fn finalize_labels(base: &OutputContext, uncovered_entries: &[u32]) -> String {
     }
 
     if changed {
-        build_asm_string(&OutputContext {
-            auto_labels: &auto_labels,
-            dead_entries: &dead_entries,
-            ..*base
-        })
+        build_asm_string(&base.with_labels(&auto_labels, &dead_entries))
     } else {
         first_asm
     }

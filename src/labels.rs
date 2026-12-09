@@ -61,21 +61,21 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     let is_suppressed = |va| is_interior_target(ctx, va);
 
     // Code instructions: branch targets, VA immediates, absolute mem-refs.
-    for (_, insn) in ctx.code_insns() {
-        if let Some(t) = get_branch_target(&insn)
+    for insn in ctx.code.insns.values() {
+        if let Some(t) = get_branch_target(insn)
             && auto.contains(&t)
             && !is_suppressed(t)
         {
             refs.insert(t);
         }
-        if !is_bitop_reg_imm(&insn)
-            && let Some(imm) = find_va_immediate(&insn, |v| ctx.fw.contains_va(v))
+        if !is_bitop_reg_imm(insn)
+            && let Some(imm) = find_va_immediate(insn, |v| ctx.fw.contains_va(v))
             && auto.contains(&imm)
             && !is_suppressed(imm)
         {
             refs.insert(imm);
         }
-        if let Some(mem) = find_absolute_mem_ref(&insn, |v| ctx.fw.contains_va(v))
+        if let Some(mem) = find_absolute_mem_ref(insn, |v| ctx.fw.contains_va(v))
             && auto.contains(&mem)
             && !is_suppressed(mem)
         {
@@ -107,7 +107,7 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
 pub fn shadowed_code_starts(ctx: &OutputContext) -> HashSet<usize> {
     let mut shadow = HashSet::new();
     let mut end = 0usize;
-    for (off, insn) in ctx.code_insns() {
+    for (&off, insn) in &ctx.code.insns {
         if off < end {
             shadow.insert(off);
         } else {
@@ -187,22 +187,22 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
     let is_fw_va = |v| ctx.fw.contains_va(v);
     let mut targets = HashSet::new();
 
-    for (off, insn) in ctx.code_insns() {
+    for (&off, insn) in &ctx.code.insns {
         // Skip overlapping/shadowed starts: the emitter never emits them, so
         // their branch/immediate operands must not create labels.
         if shadowed.contains(&off) {
             continue;
         }
 
-        if is_branch(&insn) {
-            if let Some(target) = get_branch_target(&insn) {
+        if is_branch(insn) {
+            if let Some(target) = get_branch_target(insn) {
                 if is_fw_va(target) && !sym_map.is_known_va(target) {
                     targets.insert(target);
                 }
                 continue;
             }
             // Indirect branch (e.g. `jmp [eax*4 + table]`): label the base.
-            if let Some(target) = find_absolute_mem_ref(&insn, is_fw_va)
+            if let Some(target) = find_absolute_mem_ref(insn, is_fw_va)
                 && !sym_map.is_known_va(target)
             {
                 targets.insert(target);
@@ -214,8 +214,8 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
             // Applies to both `jmp` switch tables and `call [cs:reg*4+base]`
             // function dispatch tables (segment override is transparent in flat
             // 32-bit memory model).
-            if !is_conditional_branch(&insn)
-                && let Some(base_va) = jump_table_base(&insn)
+            if !is_conditional_branch(insn)
+                && let Some(base_va) = jump_table_base(insn)
             {
                 for entry in jump_table_entries(ctx.fw, base_va, ctx.text_end_va) {
                     if !is_interior_target(ctx, entry) && !sym_map.is_known_va(entry) {
@@ -231,10 +231,10 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
         // All other instructions (including mov reg,imm32) use the string-interior
         // filter below to suppress numeric constants that coincidentally fall in
         // the firmware VA range (e.g. arithmetic operands inside string data).
-        let imm = (!is_bitop_reg_imm(&insn))
-            .then(|| find_va_immediate(&insn, is_fw_va))
+        let imm = (!is_bitop_reg_imm(insn))
+            .then(|| find_va_immediate(insn, is_fw_va))
             .flatten();
-        let mem = find_absolute_mem_ref(&insn, is_fw_va);
+        let mem = find_absolute_mem_ref(insn, is_fw_va);
         for target in [imm, mem].into_iter().flatten() {
             if !sym_map.is_known_va(target) && !is_interior_target(ctx, target) {
                 targets.insert(target);
@@ -309,8 +309,7 @@ fn collect_data_pointer_targets(
 /// bytes), which suppresses the `L_0x…` reference, but the label must still
 /// be defined so NASM resolves it without emitting an R_386_PC8 relocation.
 pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) {
-    let no_labels = HashSet::new();
-    let bootstrap_map = ctx.symbol_map(&no_labels);
+    let bootstrap_map = ctx.without_labels().symbol_map();
     let branch_targets = collect_branch_targets(ctx, &bootstrap_map);
     let mut labels = branch_targets.clone();
     collect_data_pointer_targets(ctx, &bootstrap_map, &mut labels);
