@@ -19,6 +19,7 @@ mod output;
 mod vxworks;
 mod x86;
 
+use annotations::Annotations;
 use discover::CodeMap;
 use firmware::Firmware;
 use labels::{
@@ -26,6 +27,7 @@ use labels::{
     referenced_auto_labels, shadowed_code_starts,
 };
 use output::{OutputContext, build_asm_string, generate_output};
+use vxworks::SymbolTable;
 
 #[derive(Parser)]
 #[command(name = "mbm-decompiler")]
@@ -80,17 +82,67 @@ fn main() -> Result<()> {
     );
 
     let symtab = vxworks::parse_symbol_table(&fw);
-    let symbols = &symtab.symbols;
     println!(
         "Symbol table: {} symbols ({} entries, {} SMV entries, {} name strings, {} plain SMV names)",
-        symbols.len(),
+        symtab.symbols.len(),
         symtab.entries.len(),
         symtab.smv_entries.len(),
         symtab.name_strings.len(),
         symtab.plain_name_strings.len()
     );
 
-    let annotations = annotations::Annotations::load_from_dir(&args.annotations)?;
+    let annotations = Annotations::load_from_dir(&args.annotations)?;
+
+    let found = discover(&fw, &symtab, &annotations, args.loose);
+    let code = CodeMap::new(&fw, &found.code_offsets, &found.bit16_code_offsets);
+    let data_bytes = code.is_code.iter().filter(|&&c| !c).count();
+    println!(
+        "Data / uncovered bytes: {}  ({:.1}%)",
+        data_bytes,
+        100.0 * data_bytes as f64 / fw.content.len() as f64
+    );
+
+    let base = OutputContext::new(
+        &fw,
+        &symtab,
+        found.text_end_va,
+        &code,
+        &annotations,
+        args.loose,
+    );
+    let asm_string = finalize_labels(&base, &found.uncovered_entries);
+
+    generate_output(&asm_string, &args.output, &args.firmware, fw.base_va)?;
+
+    println!("\nDone. Build with:  cd {} && make", args.output.display());
+    println!(
+        "Verify with:       cd {} && make check",
+        args.output.display()
+    );
+
+    Ok(())
+}
+
+/// What `discover` found to be code.
+struct Discovery {
+    /// End of `.text`: where the first initialized-data symbol begins.
+    text_end_va: u32,
+    code_offsets: BTreeSet<usize>,
+    bit16_code_offsets: BTreeSet<usize>,
+    /// Entry points that discover_uncovered_code recovered.
+    uncovered_entries: Vec<u32>,
+}
+
+/// Find the code: by control flow from the TEXT symbols and the annotated
+/// 16-bit entries, then unreachable functions in the uncovered spans, then
+/// the alignment padding between functions.
+fn discover(
+    fw: &Firmware,
+    symtab: &SymbolTable,
+    annotations: &Annotations,
+    loose: bool,
+) -> Discovery {
+    let symbols = &symtab.symbols;
 
     // Only use TEXT/code symbols as entry points; data symbols would cause
     // BFS to disassemble data regions, corrupting instruction boundaries.
@@ -99,7 +151,7 @@ fn main() -> Result<()> {
         .filter(|(_, s)| s.is_code())
         .filter(|(va, _)| {
             fw.va_to_offset(**va)
-                .is_some_and(|off| !discover::text_symbol_looks_like_data(&fw, off))
+                .is_some_and(|off| !discover::text_symbol_looks_like_data(fw, off))
         })
         .map(|(&va, _)| va);
     // `.text` ends where the first initialized-data symbol begins.
@@ -109,19 +161,19 @@ fn main() -> Result<()> {
         .map(|(&va, _)| va)
         .min()
         .unwrap_or_else(|| fw.offset_to_va(fw.content.len()));
-    let mut code_offsets = discover::discover_code(&fw, entry_points, text_end_va, 32);
+    let mut code_offsets = discover::discover_code(fw, entry_points, text_end_va, 32);
 
     // Discover 16-bit code offsets from annotated entry points.
     let bit16_entry_points = annotations.bit16_entries.iter().copied();
-    let bit16_code_offsets = discover::discover_code(&fw, bit16_entry_points, text_end_va, 16);
+    let bit16_code_offsets = discover::discover_code(fw, bit16_entry_points, text_end_va, 16);
     println!("16-bit code offsets: {}", bit16_code_offsets.len());
     code_offsets.extend(&bit16_code_offsets);
 
     // Functions reachable only through pointers in data: scan uncovered spans
     // for instruction sequences, then follow branches from what turns up.
-    let protected_offsets = discover::protected_offsets(&fw, &symtab);
+    let protected_offsets = discover::protected_offsets(fw, symtab);
     let uncovered_entries = discover::discover_uncovered_code(
-        &fw,
+        fw,
         &mut code_offsets,
         &bit16_code_offsets,
         &protected_offsets,
@@ -132,7 +184,7 @@ fn main() -> Result<()> {
     );
     // The scan is linear; BFS reaches the shared epilogues it jumps to.
     code_offsets.extend(discover::discover_code(
-        &fw,
+        fw,
         uncovered_entries.iter().copied(),
         text_end_va,
         32,
@@ -150,27 +202,23 @@ fn main() -> Result<()> {
 
     // Bootstrap auto-labels from the pre-fill code_offsets; they serve only as
     // gap-fill boundaries and are recomputed after the fill.
-    let no_labels: HashSet<u32> = HashSet::new();
-    let bootstrap_code = CodeMap::new(&fw, &code_offsets, &bit16_code_offsets);
-    let bootstrap_ctx = OutputContext {
-        fw: &fw,
-        symtab: &symtab,
+    let bootstrap_code = CodeMap::new(fw, &code_offsets, &bit16_code_offsets);
+    let (bootstrap_labels, _) = compute_auto_labels(&OutputContext::new(
+        fw,
+        symtab,
         text_end_va,
-        code: &bootstrap_code,
-        annotations: &annotations,
-        auto_labels: &no_labels,
-        dead_entries: &no_labels,
-        loose_encoding: args.loose,
-    };
-    let (bootstrap_labels, _) = compute_auto_labels(&bootstrap_ctx);
-    for &va in &bootstrap_labels {
-        if let Some(off) = fw.va_to_offset(va) {
-            boundary_offsets.insert(off);
-        }
-    }
+        &bootstrap_code,
+        annotations,
+        loose,
+    ));
+    boundary_offsets.extend(
+        bootstrap_labels
+            .iter()
+            .filter_map(|&va| fw.va_to_offset(va)),
+    );
 
     discover::fill_padding_gaps(
-        &fw,
+        fw,
         &mut code_offsets,
         &boundary_offsets,
         &bit16_code_offsets,
@@ -178,39 +226,30 @@ fn main() -> Result<()> {
 
     println!("Code offsets discovered: {}", code_offsets.len());
 
-    let code = CodeMap::new(&fw, &code_offsets, &bit16_code_offsets);
-    let data_bytes = code.is_code.iter().filter(|&&c| !c).count();
-    println!(
-        "Data / uncovered bytes: {}  ({:.1}%)",
-        data_bytes,
-        100.0 * data_bytes as f64 / fw.content.len() as f64
-    );
-
-    // ── Prune auto-labels: remove orphans ────────────────────────────────
-    // Every context below differs from `base` only in its label sets.
-    let base = OutputContext {
-        fw: &fw,
-        symtab: &symtab,
+    Discovery {
         text_end_va,
-        code: &code,
-        annotations: &annotations,
-        auto_labels: &no_labels,
-        dead_entries: &no_labels,
-        loose_encoding: args.loose,
-    };
-    // Recompute auto-labels and must_keep with the FINAL code_offsets (after
-    // fill_padding_gaps). The bootstrap pass above ran before alignment-NOP
-    // padding was in code_offsets, so a bogus instruction decoded inside padding
-    // (or overlapping a real instruction) had no NOP anchor and could be trusted
-    // as a branch, creating an instruction-splitting must_keep label. With the
-    // padding present, shadowed_code_starts tiles those overlaps away.
-    let (mut auto_labels, must_keep) = compute_auto_labels(&base);
+        code_offsets,
+        bit16_code_offsets,
+        uncovered_entries,
+    }
+}
+
+/// Settle the auto-labels and dead-entry marks for the final code map and
+/// return the NASM source built with them. `base` has no labels yet.
+fn finalize_labels(base: &OutputContext, uncovered_entries: &[u32]) -> String {
+    let fw = base.fw;
+    let code = base.code;
+    // Recompute with the final code map: the padding fill_padding_gaps added
+    // lets shadowed_code_starts tile away bogus decodes inside padding, which
+    // would otherwise pass for branches and split instructions with must_keep
+    // labels.
+    let (mut auto_labels, must_keep) = compute_auto_labels(base);
     // A fast structural scan (no string building) finds which labels are
     // referenced. It reports candidate targets filtered by membership in
     // auto_labels, so one pass is a fixed point.
     let referenced = collect_referenced_auto_labels(&OutputContext {
         auto_labels: &auto_labels,
-        ..base
+        ..*base
     });
     auto_labels.retain(|va| referenced.contains(va) || must_keep.contains(va));
     // Strip labels that the lookback decode in target_is_insn_interior places
@@ -219,7 +258,7 @@ fn main() -> Result<()> {
     // so they can survive above.
     let interior = insn_interior_labels(&OutputContext {
         auto_labels: &auto_labels,
-        ..base
+        ..*base
     });
     auto_labels.retain(|va| !interior.contains(va));
 
@@ -228,7 +267,7 @@ fn main() -> Result<()> {
     // Skip entries whose offsets are "shadowed" (covered by an earlier instruction's
     // byte span in the emitter's linear pass) because adding a label there splits
     // the instruction into db bytes and causes cascading errors.
-    let shadowed = shadowed_code_starts(&base);
+    let shadowed = shadowed_code_starts(base);
     let mut dead_entries: HashSet<u32> = uncovered_entries
         .iter()
         .copied()
@@ -243,18 +282,21 @@ fn main() -> Result<()> {
 
     // Post-pass: the pruning pass keeps labels matched by raw data words
     // that are interior to another instruction's byte span (because
-    // target_is_insn_interior returns false for code_offsets entries). These
-    // produce db-splits and zero symbolic references. Fix in three steps:
+    // target_is_insn_interior returns false at a known instruction start).
+    // These produce db-splits and zero symbolic references. Fix in three
+    // steps:
     //
     //  1. Build a first NASM pass to find which labels ARE referenced
     //     symbolically (e.g. by dispatch-table `dd L_0x...` entries).
     //  2. Interior labels with no symbolic reference → remove from auto_labels
     //     entirely (the covering instruction reassembles identically without them).
     //  3. Boundary labels with no symbolic reference → annotate "; dead".
+
+    // Step 1: find the labels the first pass references.
     let first_asm = build_asm_string(&OutputContext {
         auto_labels: &auto_labels,
         dead_entries: &dead_entries,
-        ..base
+        ..*base
     });
     let sym_refs = referenced_auto_labels(&first_asm);
 
@@ -279,24 +321,13 @@ fn main() -> Result<()> {
         changed = true;
     }
 
-    let asm_string = if changed {
+    if changed {
         build_asm_string(&OutputContext {
             auto_labels: &auto_labels,
             dead_entries: &dead_entries,
-            ..base
+            ..*base
         })
     } else {
         first_asm
-    };
-
-    // ── Generate output ───────────────────────────────────────────────────
-    generate_output(&asm_string, &args.output, &args.firmware, fw.base_va)?;
-
-    println!("\nDone. Build with:  cd {} && make", args.output.display());
-    println!(
-        "Verify with:       cd {} && make check",
-        args.output.display()
-    );
-
-    Ok(())
+    }
 }

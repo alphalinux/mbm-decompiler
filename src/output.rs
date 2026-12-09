@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 
@@ -43,7 +44,31 @@ pub struct OutputContext<'a> {
     pub loose_encoding: bool,
 }
 
+/// The label sets of a context that has none yet.
+static NO_LABELS: LazyLock<HashSet<u32>> = LazyLock::new(HashSet::new);
+
 impl<'a> OutputContext<'a> {
+    /// A context with no auto-labels or dead entries.
+    pub fn new(
+        fw: &'a Firmware,
+        symtab: &'a SymbolTable,
+        text_end_va: u32,
+        code: &'a CodeMap,
+        annotations: &'a Annotations,
+        loose_encoding: bool,
+    ) -> Self {
+        Self {
+            fw,
+            symtab,
+            text_end_va,
+            code,
+            annotations,
+            auto_labels: &NO_LABELS,
+            dead_entries: &NO_LABELS,
+            loose_encoding,
+        }
+    }
+
     pub fn symbol_map<'b>(&self, auto_labels: &'b HashSet<u32>) -> SymbolMap<'b>
     where
         'a: 'b,
