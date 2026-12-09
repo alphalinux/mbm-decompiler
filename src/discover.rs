@@ -14,7 +14,7 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use crate::firmware::{Firmware, cstring_len, is_str_byte, read_dwords, read_u32_le, text_run_len};
 use crate::vxworks::SymbolTable;
 use crate::x86::{
-    get_branch_target, is_block_terminator, is_call, is_conditional_branch, is_loope_or_loopne,
+    get_branch_target, is_block_terminator, is_branch, is_conditional_branch, is_loope_or_loopne,
 };
 
 /// True if the 32-bit `insn` at `off` never appears in compiled C code, so
@@ -77,8 +77,7 @@ pub fn discover_code(
             code_offsets.insert(off);
 
             // Enqueue branch targets.
-            let is_jmp_or_call = insn.mnemonic() == Mnemonic::Jmp || is_call(&insn);
-            if is_jmp_or_call || is_conditional_branch(&insn) {
+            if is_branch(&insn) {
                 if let Some(target) = get_branch_target(&insn)
                     && fw.contains_va(target)
                     && !visited.contains(&target)
@@ -90,7 +89,7 @@ pub fn discover_code(
                 //   call dword [reg*4 + table_va]   (handler/vtable)
                 // Scan the table entries as code entry points.
                 if bits == 32
-                    && is_jmp_or_call
+                    && !is_conditional_branch(&insn)
                     && let Some(table_va) = jump_table_base(&insn)
                 {
                     for target in jump_table_entries(fw, table_va, text_end_va) {

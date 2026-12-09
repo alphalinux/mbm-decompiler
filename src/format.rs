@@ -10,12 +10,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
-use iced_x86::{Formatter, Instruction, Mnemonic, NasmFormatter, OpKind};
+use iced_x86::{Formatter, Instruction, NasmFormatter, OpKind};
 
 use crate::vxworks::Symbol;
 use crate::x86::{
-    find_absolute_mem_ref, find_va_immediate, get_branch_target, has_memory_operand, is_call,
-    is_conditional_branch, mem_operand_hint,
+    find_absolute_mem_ref, find_va_immediate, get_branch_target, has_memory_operand,
+    mem_operand_hint,
 };
 
 pub struct SymbolMap<'a> {
@@ -188,43 +188,32 @@ pub fn format_instruction(
 ) -> String {
     let nasm_text = format_with_nasm(insn, bytes, bits, loose);
 
-    let is_jmp = insn.mnemonic() == Mnemonic::Jmp;
-    let is_cond = is_conditional_branch(insn);
-    let is_call_insn = is_call(insn);
-
     // Direct branch/call: replace the hex target with a label name.
-    // The iced-x86 output already contains 'short'/'near' hints where needed;
-    // we just substitute the hex address in that string.
-    if (is_jmp || is_cond || is_call_insn) && insn.op0_kind() != OpKind::Memory {
-        if let Some(target) = get_branch_target(insn)
-            && let Some(name) = sym.name_for(target)
-        {
-            let replaced = replace_hex_imm(&nasm_text, target, &name);
+    let mut text = nasm_text;
+    if let Some(target) = get_branch_target(insn) {
+        if let Some(name) = sym.name_for(target) {
+            let replaced = replace_hex_imm(&text, target, &name);
             // In 16-bit mode NasmFormatter shows the 16-bit segment offset
             // (e.g. 0x7168) while target is the full firmware VA (0x00107168).
             // If the full-VA replacement missed, retry with the low 16 bits.
-            let replaced = if replaced == nasm_text && insn.op0_kind() == OpKind::NearBranch16 {
-                replace_hex_imm(&nasm_text, insn.near_branch16() as u32, &name)
+            text = if replaced == text && insn.op0_kind() == OpKind::NearBranch16 {
+                replace_hex_imm(&text, insn.near_branch16() as u32, &name)
             } else {
                 replaced
             };
-            return format!("\t{}", align_operands(replaced.trim_start()));
         }
-        return format!("\t{}", align_operands(nasm_text.trim_start()));
-    }
-
-    // Non-branch: substitute firmware VA immediates and memory references.
-    let mut text = nasm_text;
-
-    if let Some(va) = find_va_immediate(insn, |v| sym.is_known_va(v))
-        && let Some(name) = sym.name_for(va)
-    {
-        text = replace_hex_imm(&text, va, &name);
-    }
-    if let Some(va) = find_absolute_mem_ref(insn, |v| sym.is_known_va(v))
-        && let Some(name) = sym.name_for(va)
-    {
-        text = replace_hex_va(&text, va, &name);
+    } else {
+        // Substitute firmware VA immediates and memory references.
+        if let Some(va) = find_va_immediate(insn, |v| sym.is_known_va(v))
+            && let Some(name) = sym.name_for(va)
+        {
+            text = replace_hex_imm(&text, va, &name);
+        }
+        if let Some(va) = find_absolute_mem_ref(insn, |v| sym.is_known_va(v))
+            && let Some(name) = sym.name_for(va)
+        {
+            text = replace_hex_va(&text, va, &name);
+        }
     }
 
     format!("\t{}", align_operands(text.trim_start()))

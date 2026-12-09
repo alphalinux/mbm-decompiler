@@ -421,6 +421,12 @@ pub fn is_call(insn: &Instruction) -> bool {
     insn.mnemonic() == Mnemonic::Call
 }
 
+/// True for jmp, call and the conditional branches: the instructions whose
+/// target `get_branch_target` resolves when it is direct.
+pub fn is_branch(insn: &Instruction) -> bool {
+    matches!(insn.mnemonic(), Mnemonic::Jmp | Mnemonic::Call) || is_conditional_branch(insn)
+}
+
 /// Extract the resolved absolute target of a direct call/jmp/conditional-branch.
 /// Returns None for indirect branches (through register or memory).
 pub fn get_branch_target(insn: &Instruction) -> Option<u32> {

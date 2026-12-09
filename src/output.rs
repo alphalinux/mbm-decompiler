@@ -19,7 +19,7 @@ use crate::format::{SymbolMap, escape_for_nasm, format_instruction, label_for_va
 use crate::vxworks::{SYM_TYPE_BSS, SymbolTable};
 use crate::x86::{
     decode_insn_bits, find_absolute_mem_ref, find_va_immediate, get_branch_target,
-    is_bitop_reg_imm, is_call, is_conditional_branch, nasm_re_encodes_identically,
+    is_bitop_reg_imm, is_branch, is_call, is_conditional_branch, nasm_re_encodes_identically,
 };
 
 /// Fixed head of firmware.nasm: the file comment and the table macros.
@@ -472,9 +472,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 // R_386_PC8/PC32 relocation against the NULL symbol, which
                 // the linker cannot resolve. Force raw bytes in that case.
                 let force_raw = !ctx.loose_encoding
-                    && (insn.mnemonic() == iced_x86::Mnemonic::Jmp
-                        || is_conditional_branch(&insn)
-                        || is_call(&insn))
+                    && is_branch(&insn)
                     && get_branch_target(&insn).is_some_and(|t| sym_map.name_for(t).is_none());
                 if ctx.loose_encoding || (!force_raw && nasm_re_encodes_identically(&insn, slice)) {
                     // Align the hex comment at tab-stop column 56.
@@ -1723,8 +1721,7 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
             continue;
         }
 
-        let is_jmp_or_call = insn.mnemonic() == iced_x86::Mnemonic::Jmp || is_call(&insn);
-        if is_jmp_or_call || is_conditional_branch(&insn) {
+        if is_branch(&insn) {
             if let Some(target) = get_branch_target(&insn) {
                 if is_fw_va(target) && !sym_map.is_known_va(target) {
                     targets.insert(target);
@@ -1744,7 +1741,7 @@ fn collect_branch_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u
             // Applies to both `jmp` switch tables and `call [cs:reg*4+base]`
             // function dispatch tables (segment override is transparent in flat
             // 32-bit memory model).
-            if is_jmp_or_call
+            if !is_conditional_branch(&insn)
                 && let Some(base_va) = jump_table_base(&insn)
             {
                 for entry in jump_table_entries(ctx.fw, base_va, ctx.text_end_va) {
