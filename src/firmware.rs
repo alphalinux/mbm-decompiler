@@ -129,3 +129,32 @@ pub fn read_u32_le(b: &[u8], off: usize) -> u32 {
 pub fn read_dwords<const N: usize>(b: &[u8], off: usize) -> [u32; N] {
     std::array::from_fn(|i| read_u32_le(b, off + i * 4))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{cstring_len, is_db_text_byte, is_str_byte, text_run_len};
+
+    #[test]
+    fn str_runs() {
+        // 0x07 is a db escape but not a string byte for the heuristics.
+        assert_eq!(text_run_len(b"a\tb\x07c", 0, is_str_byte), 3);
+        assert_eq!(text_run_len(b"a\tb\x07c", 0, is_db_text_byte), 5);
+        assert_eq!(cstring_len(b"ab\x00", 0, 2, is_str_byte), Some(3));
+        assert_eq!(cstring_len(b"ab\x00", 0, 3, is_str_byte), None);
+        assert_eq!(cstring_len(b"ab", 0, 2, is_str_byte), None);
+    }
+
+    #[test]
+    fn db_text_runs() {
+        let b = b"\x01ab\tc\x00\xff";
+        assert_eq!(text_run_len(b, 1, is_db_text_byte), 4);
+        assert_eq!(text_run_len(b, 0, is_db_text_byte), 0);
+        assert_eq!(text_run_len(b, b.len(), is_db_text_byte), 0);
+        assert_eq!(cstring_len(b"abc\x00", 0, 3, is_db_text_byte), Some(4));
+        assert_eq!(cstring_len(b"abc\x00", 1, 2, is_db_text_byte), Some(3));
+        assert_eq!(cstring_len(b"abc\x00", 0, 4, is_db_text_byte), None);
+        // Not NUL-terminated: the run ends at a non-string byte or the end.
+        assert_eq!(cstring_len(b"abc\xff", 0, 3, is_db_text_byte), None);
+        assert_eq!(cstring_len(b"abc", 0, 3, is_db_text_byte), None);
+    }
+}

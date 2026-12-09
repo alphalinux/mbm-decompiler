@@ -499,3 +499,65 @@ pub fn find_absolute_mem_ref(
     let va = u32::try_from(insn.memory_displacement64()).ok()?;
     (has_memory_operand(insn) && va != 0 && is_firmware_va(va)).then_some(va)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{nasm_shortens_opcode, sib_byte};
+
+    #[test]
+    fn shortens() {
+        let cases: &[&[u8]] = &[
+            &[0x66, 0x8e, 0xd8],                               // 1: mov ds, ax
+            &[0xc1, 0xe0, 0x01],                               // 2: shl eax, 1
+            &[0x66, 0xc1, 0xeb, 0x01],                         // 2: shr bx, 1
+            &[0x8b, 0x05, 0x00, 0x10, 0x20, 0x00],             // 3: mov eax, [0x201000]
+            &[0x2e, 0x66, 0x89, 0x05, 0x00, 0x10, 0x20, 0x00], // 3: mov cs:[..], ax
+            &[0x66, 0x81, 0xc0, 0x05, 0x00],                   // 4: add ax, 5
+            &[0x66, 0x81, 0x04, 0x24, 0x05, 0x00],             // 4: add word [esp], 5
+            &[0x66, 0x81, 0x04, 0x25, 0, 0, 0, 0, 0x05, 0x00], // 4: SIB disp32
+            &[0x68, 0x05, 0x00, 0x00, 0x00],                   // 5: push 5
+            &[0x05, 0x7f, 0x00, 0x00, 0x00],                   // 6: add eax, 127
+            &[0x81, 0xc3, 0xff, 0xff, 0xff, 0xff],             // 7: add ebx, -1
+            &[0x69, 0xc0, 0x10, 0x00, 0x00, 0x00],             // 7: imul eax, eax, 16
+            &[0xff, 0xc0],                                     // 8: inc eax
+            &[0x66, 0xff, 0xc8],                               // 8: dec ax
+            &[0xff, 0xf3],                                     // 8: push ebx
+            &[0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00],             // 9: mov eax, 1
+            &[0x66, 0xc7, 0xc0, 0x01, 0x00],                   // 9: mov ax, 1
+            &[0x67, 0x90],                                     // 10: a16 nop
+        ];
+        for bytes in cases {
+            assert!(nasm_shortens_opcode(bytes), "{bytes:02x?}");
+        }
+    }
+
+    #[test]
+    fn keeps() {
+        let cases: &[&[u8]] = &[
+            &[0x89, 0xc8],                                     // mov eax, ecx
+            &[0x8e, 0xd8],                                     // mov ds, eax
+            &[0xc1, 0xe0, 0x02],                               // shl eax, 2
+            &[0x8b, 0x45, 0x08],                               // mov eax, [ebp+8]
+            &[0x66, 0x81, 0xc0, 0x00, 0x01],                   // add ax, 0x100
+            &[0x66, 0x81, 0x04, 0x25, 0, 0, 0, 0, 0x00, 0x01], // SIB disp32, 0x100
+            &[0x68, 0x00, 0x01, 0x00, 0x00],                   // push 0x100
+            &[0x05, 0x80, 0x00, 0x00, 0x00],                   // add eax, 128
+            &[0x69, 0xc0, 0x00, 0x01, 0x00, 0x00],             // imul eax, eax, 0x100
+            &[0x83, 0xc0, 0x01],                               // add eax, 1
+            &[0xff, 0xd0],                                     // call eax
+            &[0xff, 0x30],                                     // push dword [eax]
+            &[0xc7, 0x00, 0x01, 0x00, 0x00, 0x00],             // mov dword [eax], 1
+            &[0x67, 0xa4],                                     // a16 movsb
+            &[0x67, 0x8b, 0x00],                               // mov eax, [bx+si]
+        ];
+        for bytes in cases {
+            assert!(!nasm_shortens_opcode(bytes), "{bytes:02x?}");
+        }
+    }
+
+    #[test]
+    fn sib() {
+        assert_eq!(sib_byte(&[0x8b, 0x44, 0x24, 0x08]), Some(0x24)); // mov eax, [esp+8]
+        assert_eq!(sib_byte(&[0x67, 0x8b, 0x44, 0x20]), None); // mov eax, [si+0x20]
+    }
+}
