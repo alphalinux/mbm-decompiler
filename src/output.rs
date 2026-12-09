@@ -1647,18 +1647,14 @@ fn target_is_string_interior(ctx: &OutputContext, t_off: usize) -> bool {
         && (is_str_byte(content[t_off - 2]) || content[t_off - 2] == 0x00)
 }
 
-/// True if `t_off` appears to fall inside a multi-byte instruction.
-///
-/// Tries decoding from 1..=4 bytes before `t_off` (stopping at any recognized
-/// code boundary). If any such decode produces a valid instruction whose byte
-/// span covers `t_off`, the target is in the interior of that instruction and
-/// should be suppressed.
+/// True if `t_off` is inside a known instruction, or inside one decoded from
+/// 1 to 4 bytes back that starts right after known code.
 fn target_is_insn_interior(ctx: &OutputContext, t_off: usize) -> bool {
     let (content, insns, is_code) = (&ctx.fw.content, &ctx.code.insns, &ctx.code.is_code);
     if insns.contains_key(&t_off) {
         return false;
     }
-    if t_off < is_code.len() && is_code[t_off] {
+    if is_code[t_off] {
         return true;
     }
     // In string/data regions the byte before the target is printable ASCII or NUL
@@ -1667,32 +1663,29 @@ fn target_is_insn_interior(ctx: &OutputContext, t_off: usize) -> bool {
     if t_off >= 1 && (is_str_byte(content[t_off - 1]) || content[t_off - 1] == 0x00) {
         return false;
     }
-    for lookback in 1..=4usize {
-        if t_off < lookback {
-            break;
-        }
-        let start = t_off - lookback;
+    for start in (t_off.saturating_sub(4)..t_off).rev() {
         if insns.contains_key(&start) {
             break;
         }
-        if start < is_code.len() && is_code[start] {
+        if is_code[start] {
             // `start` is an interior byte of a recognized instruction.
             // Decoding from there gives garbage; skip this lookback distance
             // (the loop will break when it reaches the instruction's start byte).
             continue;
         }
-        if ctx
-            .fw
-            .decode(start, 32)
-            .is_some_and(|insn| insn.len() > lookback)
+        // A decode from `start` that spans `t_off` counts only when the byte
+        // before `start` is inside a recognized instruction. This confirms we
+        // are right after real code and not in the middle of arbitrary data
+        // bytes (e.g. 0xdeadbeef) that happen to decode as a spanning
+        // instruction.
+        if start > 0
+            && is_code[start - 1]
+            && ctx
+                .fw
+                .decode(start, 32)
+                .is_some_and(|insn| start + insn.len() > t_off)
         {
-            // Require the byte immediately before the candidate instruction start
-            // to itself be inside a recognized instruction. This confirms we are
-            // right after real code and not in the middle of arbitrary data bytes
-            // (e.g. 0xdeadbeef) that happen to decode as a spanning instruction.
-            if start > 0 && is_code[start - 1] {
-                return true;
-            }
+            return true;
         }
     }
     false
@@ -1872,12 +1865,10 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) 
     // (e.g. symbol-table entries typed as TEXT) and produces overlapping fake
     // instruction boundaries; removing the branch target would leave `je short
     // 0x0011ebc1` (bare hex) in the output, which NASM/ld cannot relocate.
-    for (&off, insn) in &ctx.code.insns {
-        for delta in 1..insn.len() {
-            let va = ctx.fw.offset_to_va(off + delta);
-            if !branch_targets.contains(&va) {
-                labels.remove(&va);
-            }
+    for off in ctx.code.interior_offsets() {
+        let va = ctx.fw.offset_to_va(off);
+        if !branch_targets.contains(&va) {
+            labels.remove(&va);
         }
     }
 

@@ -259,12 +259,10 @@ fn main() -> Result<()> {
     // Step 2: drop interior labels with no symbolic reference; a must_keep
     // one is reachable only from dead or raw-byte code.
     let mut changed = false;
-    for (&off, insn) in &code.insns {
-        for delta in 1..insn.len() {
-            let va = fw.offset_to_va(off + delta);
-            if !sym_refs.contains(&va) && auto_labels.remove(&va) {
-                changed = true;
-            }
+    for off in code.interior_offsets() {
+        let va = fw.offset_to_va(off);
+        if !sym_refs.contains(&va) && auto_labels.remove(&va) {
+            changed = true;
         }
     }
 

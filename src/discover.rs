@@ -704,4 +704,11 @@ impl CodeMap {
         }
         Self { insns, is_code }
     }
+
+    /// The offsets of every byte after the first of each instruction.
+    pub fn interior_offsets(&self) -> impl Iterator<Item = usize> + '_ {
+        self.insns
+            .iter()
+            .flat_map(|(&off, insn)| off + 1..off + insn.len())
+    }
 }
