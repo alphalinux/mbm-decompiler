@@ -11,12 +11,6 @@ pub fn decode_insn_bits(bytes: &[u8], va: u32, bits: u32) -> Instruction {
     Decoder::with_ip(bits, bytes, va as u64, DecoderOptions::NONE).decode()
 }
 
-/// Decode one instruction from `bytes` at virtual address `va`.
-/// Returns an invalid instruction (insn.is_invalid() == true) on failure.
-pub fn decode_insn(bytes: &[u8], va: u32) -> Instruction {
-    decode_insn_bits(bytes, va, 32)
-}
-
 /// True when NASM would assemble the formatted text of `bytes` (32-bit code)
 /// to a shorter opcode, immediate or prefix form. None of these depend on the
 /// SIB or displacement encoding.
@@ -138,7 +132,7 @@ fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
     if first_op.is_some_and(|b| SRC_ADDR_OPS.contains(b)) {
         return false;
     }
-    let insn = decode_insn(rest, 0);
+    let insn = decode_insn_bits(rest, 0, 32);
     !insn.is_invalid() && !has_memory_operand(&insn)
 }
 
@@ -198,6 +192,11 @@ fn nasm_shortens_address(bytes: &[u8], insn: &Instruction) -> bool {
     base != Register::None && insn.memory_displ_size() == 4 && disp8
 }
 
+/// True if `bytes` starts with exactly one 67h (address-size) prefix.
+pub fn has_lone_67(bytes: &[u8]) -> bool {
+    matches!(bytes, [0x67, b, ..] if *b != 0x67)
+}
+
 /// True if `insn` has an explicit memory operand.
 pub fn has_memory_operand(insn: &Instruction) -> bool {
     (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory)
@@ -252,19 +251,16 @@ fn sib_byte(bytes: &[u8]) -> Option<u8> {
     bytes.get(modrm_off + 1).copied()
 }
 
-/// Returns true when the iced encoder, run at the given virtual `ip`,
-/// re-produces bytes bit-identical to `bytes`. If false, `emit_raw_with_syms`
-/// should be used instead of the NASM text form.
+/// Returns true when the iced encoder, run at the instruction's own IP,
+/// re-produces its original `bytes` bit-identically. If false,
+/// `emit_raw_with_syms` should be used instead of the NASM text form.
 ///
 /// Branch and call displacements match only when encoded at the original IP.
-pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32, bits: u32) -> bool {
-    if bits != 32 {
-        let insn = decode_insn_bits(bytes, ip, bits);
-        if insn.is_invalid() || insn.len() != bytes.len() {
-            return false;
-        }
-        let mut encoder = Encoder::new(bits);
-        if encoder.encode(&insn, ip as u64).is_err() {
+pub fn nasm_re_encodes_identically(insn: &Instruction, bytes: &[u8]) -> bool {
+    let ip = insn.ip();
+    if insn.code_size() == CodeSize::Code16 {
+        let mut encoder = Encoder::new(16);
+        if encoder.encode(insn, ip).is_err() {
             return false;
         }
         let encoded = encoder.take_buffer();
@@ -275,16 +271,7 @@ pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32, bits: u32) -> bool {
         // the iced encoder but reproduced by NASM when `a32` is prepended (see
         // format_with_nasm). `a32` adds a single 67h, so accept only
         // bytes == [0x67] ++ encoded.
-        return !has_memory_operand(&insn)
-            && bytes.len() >= 2
-            && bytes[0] == 0x67
-            && bytes[1] != 0x67
-            && encoded == bytes[1..];
-    }
-
-    let insn = decode_insn(bytes, ip);
-    if insn.is_invalid() || insn.len() != bytes.len() {
-        return false;
+        return !has_memory_operand(insn) && has_lone_67(bytes) && encoded == bytes[1..];
     }
 
     // Undocumented FPU instruction (D9 D8+i): iced decodes and re-encodes it
@@ -298,8 +285,8 @@ pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32, bits: u32) -> bool {
     // NASM would normally split [reg*2+disp] to [reg+reg*1+disp]
     // (possibly shorter), but `nosplit` in the formatter output preserves
     // the original encoding.
-    let has_mem = has_memory_operand(&insn);
-    let hint = mem_operand_hint(&insn);
+    let has_mem = has_memory_operand(insn);
+    let hint = mem_operand_hint(insn);
     let nosplit = hint == Some(NOSPLIT);
 
     // A zero-displacement hint with a segment override becomes
@@ -310,11 +297,11 @@ pub fn nasm_re_encodes_identically(bytes: &[u8], ip: u32, bits: u32) -> bool {
 
     // Reject anything NASM would shorten. nosplit pins the address form, so
     // only opcode and immediate shortening applies to it.
-    if nasm_shortens_opcode(bytes) || (!nosplit && nasm_shortens_address(bytes, &insn)) {
+    if nasm_shortens_opcode(bytes) || (!nosplit && nasm_shortens_address(bytes, insn)) {
         return false;
     }
     let mut enc = Encoder::new(32);
-    if enc.encode(&insn, ip as u64).is_err() {
+    if enc.encode(insn, ip).is_err() {
         return false;
     }
     let encoded = enc.take_buffer();

@@ -76,8 +76,8 @@ fn main() -> Result<()> {
         fw.content.len()
     );
 
-    let (symbols, symtab_entries, smv_entries, name_strings, plain_name_strings) =
-        vxworks::parse_symbol_table(&fw);
+    let symtab = vxworks::parse_symbol_table(&fw);
+    let symbols = &symtab.symbols;
     println!("Symbols: {}", symbols.len());
 
     let annotations = annotations::Annotations::load_from_dir(&args.annotations)?;
@@ -86,9 +86,7 @@ fn main() -> Result<()> {
     // BFS to disassemble data regions, corrupting instruction boundaries.
     let entry_points = symbols
         .iter()
-        .filter(|(_, s)| {
-            s.sym_type == vxworks::SYM_TYPE_TEXT && !vxworks::is_text_data_symbol(&s.name)
-        })
+        .filter(|(_, s)| s.is_code())
         .filter(|(va, _)| {
             fw.va_to_offset(**va)
                 .is_some_and(|off| !discover::text_symbol_looks_like_data(&fw, off))
@@ -111,13 +109,7 @@ fn main() -> Result<()> {
 
     // Functions reachable only through pointers in data: scan uncovered spans
     // for instruction sequences, then follow branches from what turns up.
-    let protected_offsets = discover::protected_offsets(
-        &fw,
-        &symbols,
-        &symtab_entries,
-        &name_strings,
-        &plain_name_strings,
-    );
+    let protected_offsets = discover::protected_offsets(&fw, &symtab);
     let uncovered_entries = discover::discover_uncovered_code(
         &fw,
         &mut code_offsets,
@@ -153,11 +145,7 @@ fn main() -> Result<()> {
     let empty_dead: HashSet<u32> = HashSet::new();
     let bootstrap_ctx = OutputContext {
         fw: &fw,
-        symbols: &symbols,
-        symtab_entries: &symtab_entries,
-        smv_entries: &smv_entries,
-        name_strings: &name_strings,
-        plain_name_strings: &plain_name_strings,
+        symtab: &symtab,
         code_offsets: &code_offsets,
         bit16_code_offsets: &bit16_code_offsets,
         annotations: &annotations,
@@ -193,11 +181,7 @@ fn main() -> Result<()> {
     // Every context below differs from `base` only in its label sets.
     let base = OutputContext {
         fw: &fw,
-        symbols: &symbols,
-        symtab_entries: &symtab_entries,
-        smv_entries: &smv_entries,
-        name_strings: &name_strings,
-        plain_name_strings: &plain_name_strings,
+        symtab: &symtab,
         code_offsets: &code_offsets,
         bit16_code_offsets: &bit16_code_offsets,
         annotations: &annotations,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Output generation: firmware.nasm, firmware.lds, Makefile.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
@@ -14,7 +14,7 @@ use crate::firmware::{
     text_run_len,
 };
 use crate::format::{SymbolMap, escape_for_nasm, format_instruction, label_for_va, sanitize_sym};
-use crate::vxworks::{SYM_TYPE_BSS, SmvEntry, Symbol, SymtabEntry};
+use crate::vxworks::{SYM_TYPE_BSS, SymbolTable};
 use crate::x86::{
     decode_insn_bits, find_absolute_mem_ref, find_va_immediate, get_branch_target,
     is_bitop_reg_imm, is_call, is_conditional_branch, nasm_re_encodes_identically,
@@ -22,11 +22,7 @@ use crate::x86::{
 
 pub struct OutputContext<'a> {
     pub fw: &'a Firmware,
-    pub symbols: &'a BTreeMap<u32, Symbol>,
-    pub symtab_entries: &'a BTreeMap<usize, SymtabEntry>,
-    pub smv_entries: &'a BTreeMap<usize, SmvEntry>,
-    pub name_strings: &'a HashMap<u32, String>,
-    pub plain_name_strings: &'a HashMap<u32, String>,
+    pub symtab: &'a SymbolTable,
     pub code_offsets: &'a BTreeSet<usize>,
     pub bit16_code_offsets: &'a BTreeSet<usize>,
     pub annotations: &'a Annotations,
@@ -42,7 +38,20 @@ pub struct OutputContext<'a> {
     pub loose_encoding: bool,
 }
 
-impl OutputContext<'_> {
+impl<'a> OutputContext<'a> {
+    fn symbol_map<'b>(&self, auto_labels: &'b HashSet<u32>) -> SymbolMap<'b>
+    where
+        'a: 'b,
+    {
+        SymbolMap {
+            by_va: &self.symtab.symbols,
+            labels: &self.annotations.labels,
+            auto_labels,
+            name_strings: &self.symtab.name_strings,
+            plain_name_strings: &self.symtab.plain_name_strings,
+        }
+    }
+
     /// Each code offset with its decoded instruction, in offset order.
     fn code_insns(&self) -> impl Iterator<Item = (usize, iced_x86::Instruction)> + '_ {
         self.code_offsets
@@ -238,22 +247,13 @@ fn emit_equ_block(out: &mut String, heading: &str, syms: Vec<(u32, &str)>) {
 pub fn build_asm_string(ctx: &OutputContext) -> String {
     let mut out = String::with_capacity(64 * 1024 * 1024);
 
-    let sym_map = SymbolMap {
-        by_va: ctx.symbols,
-        labels: &ctx.annotations.labels,
-        auto_labels: ctx.auto_labels,
-        name_strings: ctx.name_strings,
-        plain_name_strings: ctx.plain_name_strings,
-    };
-
-    // symtab_entries is already keyed by content offset; use it directly.
-    let symtab_by_off = ctx.symtab_entries;
-    let smv_by_off = ctx.smv_entries;
+    let sym_map = ctx.symbol_map(ctx.auto_labels);
 
     let callers = collect_callers(ctx);
 
     // Reverse name→VA map used by the table-size expression emitter.
-    let name_to_va: std::collections::HashMap<&str, u32> = ctx
+    let name_to_va: HashMap<&str, u32> = ctx
+        .symtab
         .symbols
         .iter()
         .map(|(&va, sym)| (sym.name.as_str(), va))
@@ -498,7 +498,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     writeln!(out).unwrap();
     // BSS symbols live in RAM (outside firmware image); define as absolute equates
     // so VXSYM entries and data dd references can use their names.
-    let bss_syms = (ctx.symbols.values())
+    let bss_syms = (ctx.symtab.symbols.values())
         .filter(|s| s.sym_type == SYM_TYPE_BSS)
         .map(|s| (s.va, s.name.as_str()));
     emit_equ_block(
@@ -550,7 +550,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     while off < len {
         let va = ctx.fw.offset_to_va(off);
 
-        if let Some(sym) = ctx.symbols.get(&va) {
+        if let Some(sym) = ctx.symtab.symbols.get(&va) {
             let raw_name = ctx.annotations.function_name(va, &sym.name);
             let name = sanitize_sym(raw_name);
             current_sym_name = sym.name.clone();
@@ -559,6 +559,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             current_sym_has_vc_sentinel = if current_sym_name.starts_with("vc_table") {
                 let sym_start_off = off;
                 let sym_end_off = ctx
+                    .symtab
                     .symbols
                     .range((std::ops::Bound::Excluded(va), std::ops::Bound::Unbounded))
                     .next()
@@ -593,7 +594,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     .take(MAX_SHOWN)
                     .map(|&cva| {
                         // Walk backwards to find the nearest named function.
-                        match ctx.symbols.range(..=cva).next_back() {
+                        match ctx.symtab.symbols.range(..=cva).next_back() {
                             Some((&fva, s)) => {
                                 let fname =
                                     sanitize_sym(ctx.annotations.function_name(fva, &s.name));
@@ -621,18 +622,15 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             } else {
                 writeln!(out, "{}:", name).unwrap();
             }
-        } else if ctx.annotations.labels.contains_key(&va) {
+        } else if let Some(name) = ctx.annotations.labels.get(&va) {
             // Annotation-label-only VA (not a VxWorks symbol, not an auto label):
             // still needs its definition emitted.
-            let name = sanitize_sym(ctx.annotations.labels.get(&va).unwrap());
-            writeln!(out, "{}:", name).unwrap();
-        } else if sym_map.name_strings.contains_key(&va)
-            || sym_map.plain_name_strings.contains_key(&va)
-        {
-            // Name string label: emit here so the label is defined even when
-            // has_label_inside prevents the .asciz emitter from running.
-            let lbl = sym_map.name_for(va).unwrap();
-            writeln!(out, "{}:", lbl).unwrap();
+            writeln!(out, "{}:", sanitize_sym(name)).unwrap();
+        } else if let Some(lbl) = sym_map.name_for(va) {
+            // Name string label (the only kind left): emit here so the label is
+            // defined even when has_label_inside prevents the .asciz emitter
+            // from running.
+            writeln!(out, "{lbl}:").unwrap();
         }
 
         // ── Annotation comment ─────────────────────────────────────────────
@@ -651,86 +649,79 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             if !has_label_inside(off, insn_len, ctx, &sym_map) {
                 let slice = &content[off..off + insn_len];
                 let insn = decode_insn_bits(slice, va, bits);
-                if !insn.is_invalid() {
-                    // LEA ESI alignment NOPs: emit via NOPn macro. padding_nop_len also
-                    // matches 0x90 and jmp-over-NOP runs, which stay as they are.
-                    if slice[0] == 0x8d && padding_nop_len(slice) == insn_len {
-                        writeln!(out, "\tNOP{insn_len}").unwrap();
-                        off += insn_len;
-                        last_was_code = true;
-                        continue;
-                    }
-                    // NOP_JMP: `jmp short +N` where all N bytes after the jump
-                    // are 0x90 NOPs already in code_offsets (gap-filled).
-                    // Dead labels (from discover_uncovered_code with no inbound ref)
-                    // inside the span are allowed; they are absorbed by the macro.
-                    if let [0xeb, n] = slice {
-                        let n = *n as usize;
-                        let total = 2 + n;
-                        let has_live_label_inside = (1..total).any(|k| {
-                            let va = ctx.fw.offset_to_va(off) + k as u32;
-                            (ctx.symbols.contains_key(&va)
-                                || ctx.annotations.labels.contains_key(&va)
-                                || sym_map.is_known_va(va))
-                                && !ctx.dead_entries.contains(&va)
-                        });
-                        if n > 0
-                            && off + total <= content.len()
-                            && !has_live_label_inside
-                            && content[off + 2..off + total].iter().all(|&b| b == 0x90)
-                            && (off + 2..off + total).all(|o| insn_map.contains_key(&o))
-                        {
-                            writeln!(out, "\tNOP_JMP {n}").unwrap();
-                            off += total;
-                            last_was_code = true;
-                            continue;
-                        }
-                    }
-                    let formatted =
-                        format_instruction(&insn, &sym_map, slice, bits, ctx.loose_encoding);
-                    let raw_hex: String = slice
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    // Name a known EV7 CSR offset immediate after the bytes,
-                    // where tools/check_classification.py stops reading hex.
-                    let raw_hex = match crate::csr::csr_immediate_name(&insn) {
-                        Some(name) => format!("{raw_hex}  {name}"),
-                        None => raw_hex,
-                    };
-                    // If a branch/call target has no label, NASM emits an
-                    // R_386_PC8/PC32 relocation against the NULL symbol, which
-                    // the linker cannot resolve. Force raw bytes in that case.
-                    let force_raw = !ctx.loose_encoding
-                        && (insn.mnemonic() == iced_x86::Mnemonic::Jmp
-                            || is_conditional_branch(&insn)
-                            || is_call(&insn))
-                        && get_branch_target(&insn).is_some_and(|t| sym_map.name_for(t).is_none());
-                    if ctx.loose_encoding
-                        || (!force_raw && nasm_re_encodes_identically(slice, va, bits))
-                    {
-                        // Align the hex comment at tab-stop column 56.
-                        // Compute visual column by simulating 8-stop tab expansion.
-                        let vis: usize = formatted.chars().fold(0, |col, c| {
-                            if c == '\t' {
-                                ((col / 8) + 1) * 8
-                            } else {
-                                col + 1
-                            }
-                        });
-                        let tabs = 7usize.saturating_sub(vis / 8).max(1);
-                        writeln!(out, "{formatted}{}\t; {raw_hex}", "\t".repeat(tabs - 1)).unwrap();
-                    } else {
-                        // NASM would re-encode differently (shorter, prefix-swap,
-                        // opcode alias, etc.). Emit original bytes verbatim.
-                        let cmt = format!("{}  [{}]", formatted.trim(), raw_hex);
-                        emit_raw_with_syms(slice, &insn, &sym_map, &cmt, &mut out);
-                    }
+                // LEA ESI alignment NOPs: emit via NOPn macro. padding_nop_len also
+                // matches 0x90 and jmp-over-NOP runs, which stay as they are.
+                if slice[0] == 0x8d && padding_nop_len(slice) == insn_len {
+                    writeln!(out, "\tNOP{insn_len}").unwrap();
                     off += insn_len;
                     last_was_code = true;
                     continue;
                 }
+                // NOP_JMP: `jmp short +N` where all N bytes after the jump
+                // are 0x90 NOPs already in code_offsets (gap-filled).
+                // Dead labels (from discover_uncovered_code with no inbound ref)
+                // inside the span are allowed; they are absorbed by the macro.
+                if let [0xeb, n] = slice {
+                    let n = *n as usize;
+                    let total = 2 + n;
+                    let has_live_label_inside = (1..total).any(|k| {
+                        let va = va + k as u32;
+                        sym_map.is_known_va(va) && !ctx.dead_entries.contains(&va)
+                    });
+                    if n > 0
+                        && off + total <= content.len()
+                        && !has_live_label_inside
+                        && content[off + 2..off + total].iter().all(|&b| b == 0x90)
+                        && (off + 2..off + total).all(|o| insn_map.contains_key(&o))
+                    {
+                        writeln!(out, "\tNOP_JMP {n}").unwrap();
+                        off += total;
+                        last_was_code = true;
+                        continue;
+                    }
+                }
+                let formatted =
+                    format_instruction(&insn, &sym_map, slice, bits, ctx.loose_encoding);
+                let raw_hex: String = slice
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                // Name a known EV7 CSR offset immediate after the bytes,
+                // where tools/check_classification.py stops reading hex.
+                let raw_hex = match crate::csr::csr_immediate_name(&insn) {
+                    Some(name) => format!("{raw_hex}  {name}"),
+                    None => raw_hex,
+                };
+                // If a branch/call target has no label, NASM emits an
+                // R_386_PC8/PC32 relocation against the NULL symbol, which
+                // the linker cannot resolve. Force raw bytes in that case.
+                let force_raw = !ctx.loose_encoding
+                    && (insn.mnemonic() == iced_x86::Mnemonic::Jmp
+                        || is_conditional_branch(&insn)
+                        || is_call(&insn))
+                    && get_branch_target(&insn).is_some_and(|t| sym_map.name_for(t).is_none());
+                if ctx.loose_encoding || (!force_raw && nasm_re_encodes_identically(&insn, slice)) {
+                    // Align the hex comment at tab-stop column 56.
+                    // Compute visual column by simulating 8-stop tab expansion.
+                    let vis: usize = formatted.chars().fold(0, |col, c| {
+                        if c == '\t' {
+                            ((col / 8) + 1) * 8
+                        } else {
+                            col + 1
+                        }
+                    });
+                    let tabs = 7usize.saturating_sub(vis / 8).max(1);
+                    writeln!(out, "{formatted}{}\t; {raw_hex}", "\t".repeat(tabs - 1)).unwrap();
+                } else {
+                    // NASM would re-encode differently (shorter, prefix-swap,
+                    // opcode alias, etc.). Emit original bytes verbatim.
+                    let cmt = format!("{}  [{}]", formatted.trim(), raw_hex);
+                    emit_raw_with_syms(slice, &insn, &sym_map, &cmt, &mut out);
+                }
+                off += insn_len;
+                last_was_code = true;
+                continue;
             }
             // Label inside instruction: emit ALL insn_len bytes as db, injecting
             // intermediate labels at the exact byte positions. This guarantees the
@@ -741,7 +732,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 let inner_va = ctx.fw.offset_to_va(off + k);
                 if k > 0 {
                     // The label at k=0 was already emitted by the top-of-loop block.
-                    if let Some(s) = ctx.symbols.get(&inner_va) {
+                    if let Some(s) = ctx.symtab.symbols.get(&inner_va) {
                         let raw_name = ctx.annotations.function_name(inner_va, &s.name);
                         let name = sanitize_sym(raw_name);
                         writeln!(out, "\nglobal\t{name}").unwrap();
@@ -761,7 +752,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             last_was_code = true;
             continue;
         } else {
-            if last_was_code && !ctx.symbols.contains_key(&va) {
+            if last_was_code && !ctx.symtab.symbols.contains_key(&va) {
                 writeln!(out, "; data").unwrap();
             }
             last_was_code = false;
@@ -774,7 +765,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             in_float_run = false;
 
             // SMV entry: 24-byte software management variable record.
-            if let Some(entry) = smv_by_off.get(&off)
+            if let Some(entry) = ctx.symtab.smv_entries.get(&off)
                 && off + 24 <= len
                 && !has_label_inside(off, 24, ctx, &sym_map)
             {
@@ -794,7 +785,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             }
 
             // Symtab entry: 16-byte VxWorks symbol record.
-            if let Some(entry) = symtab_by_off.get(&off)
+            if let Some(entry) = ctx.symtab.entries.get(&off)
                 && off + 16 <= len
                 && !has_label_inside(off, 16, ctx, &sym_map)
             {
@@ -819,21 +810,13 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 off += 16;
                 continue;
             }
-            // _identifier\0 string: emit as .asciz with a VA-unique label.
-            // Skip if any label falls inside the string bytes; those intermediate
-            // bytes need individual labels that .asciz would silently swallow.
-            if let Some(name) = ctx.name_strings.get(&va) {
-                let str_len = name.len() + 2; // '_' + name + NUL
-                // Label was already emitted at top of loop; only emit .asciz when
-                // no other label falls inside the string bytes.
-                if off + str_len <= len && !has_label_inside(off, str_len, ctx, &sym_map) {
-                    writeln!(out, "\tdb\t\"_{name}\", 0").unwrap();
-                    off += str_len;
-                    continue;
-                }
-            }
-            // Plain identifier\0 string (no leading '_') referenced by SMV entries.
-            if let Some(name) = ctx.plain_name_strings.get(&va) {
+            // `_identifier\0` symbol name, or a plain `identifier\0` referenced
+            // by an SMV entry. Its label was already emitted at the top of the
+            // loop. Skip if any label falls inside the string bytes; those
+            // intermediate bytes need individual labels that db would swallow.
+            let name_string = (ctx.symtab.name_strings.get(&va).map(|n| format!("_{n}")))
+                .or_else(|| ctx.symtab.plain_name_strings.get(&va).cloned());
+            if let Some(name) = name_string {
                 let str_len = name.len() + 1; // name + NUL
                 if off + str_len <= len && !has_label_inside(off, str_len, ctx, &sym_map) {
                     writeln!(out, "\tdb\t\"{name}\", 0").unwrap();
@@ -901,7 +884,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 && {
                     let w = read_u32_le(content, off);
                     ctx.fw.contains_va(w)
-                        && (sym_map.auto_labels.contains(&w) || ctx.symbols.contains_key(&w))
+                        && (sym_map.auto_labels.contains(&w) || ctx.symtab.symbols.contains_key(&w))
                 };
             // Struct-table symbols use fixed-width macro rows; bytes that look
             // like short strings are field values, not embedded string literals.
@@ -919,7 +902,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             // printf fragment), so allow a single char.
             let va_is_labeled = sym_map.auto_labels.contains(&va)
                 || ctx.annotations.labels.contains_key(&va)
-                || ctx.symbols.contains_key(&va);
+                || ctx.symtab.symbols.contains_key(&va);
             // In a null-terminated string pool the byte immediately before the
             // current offset is 0x00 (end of a prior string), so short entries
             // like "%d" are unambiguously strings, not data coincidences.
@@ -968,9 +951,9 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
 
             // VC_ENTRY: 4-dword row of a vc_table_N structure.
             // Each dword is a small value (< 0x1000) or the row terminator (0xffffffff).
-            // Only emit inside vc_table_* symbol regions to avoid false positives.
-            if current_sym_name.starts_with("vc_table")
-                && current_sym_has_vc_sentinel
+            // Only emit inside vc_table_* symbol regions (which the sentinel
+            // flag implies) to avoid false positives.
+            if current_sym_has_vc_sentinel
                 && off.is_multiple_of(4)
                 && off + 16 <= len
                 && !insn_map.contains_key(&(off + 4))
@@ -1048,7 +1031,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 let d: [u32; 6] = read_dwords(content, off);
                 let is_ppp_entry = d[0] > 0
                     && d[0] < 0x10000
-                    && (1..5).all(|i| ctx.symbols.contains_key(&d[i]))
+                    && (1..5).all(|i| ctx.symtab.symbols.contains_key(&d[i]))
                     && ctx.fw.contains_va(d[5]);
                 if is_ppp_entry {
                     let base_va = ctx.fw.offset_to_va(off);
@@ -1192,7 +1175,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                 && !has_named_label_inside(off, 12, ctx)
             {
                 let d: [u32; 3] = read_dwords(content, off);
-                if d[0] > 0x10000 && ctx.symbols.contains_key(&d[1]) && d[2] == 0 {
+                if d[0] > 0x10000 && ctx.symtab.symbols.contains_key(&d[1]) && d[2] == 0 {
                     let base_va = ctx.fw.offset_to_va(off);
                     emit_inner_label_equs(&mut out, &sym_map, base_va, 12);
                     let handler = sym_map.name_or_hex(d[1]);
@@ -1413,7 +1396,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     writeln!(out, "\tSTAT_ENTRY\t{}, {:#010x}", name, d[2]).unwrap();
                     off += 16;
                     // The table has no terminator row; mark its end where a symbol follows.
-                    if ctx.symbols.contains_key(&ctx.fw.offset_to_va(off)) {
+                    if ctx.symtab.symbols.contains_key(&ctx.fw.offset_to_va(off)) {
                         writeln!(out, "\t; end of statTbl").unwrap();
                     }
                     continue;
@@ -1552,7 +1535,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                         if sym_map.is_known_va(nva) {
                             break;
                         }
-                        if symtab_by_off.contains_key(&next) {
+                        if ctx.symtab.entries.contains_key(&next) {
                             break;
                         }
                         z += 1;
@@ -1739,7 +1722,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     if sym_map.is_known_va(nva) {
                         break;
                     }
-                    if symtab_by_off.contains_key(&next) {
+                    if ctx.symtab.entries.contains_key(&next) {
                         break;
                     }
                     // Stop before FPU float constant targets; their low bytes may be
@@ -1815,7 +1798,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
                     if sym_map.is_known_va(next_va) || ctx.annotations.comment(next_va).is_some() {
                         break;
                     }
-                    if symtab_by_off.contains_key(&next_off) {
+                    if ctx.symtab.entries.contains_key(&next_off) {
                         break;
                     }
                     // Don't eat bytes that qualify as a dd word.
@@ -2046,10 +2029,10 @@ fn ext80_to_f64(exp_word: u32, mant_hi: u32, mant_lo: u32) -> f64 {
 fn has_named_label_inside(off: usize, len: usize, ctx: &OutputContext) -> bool {
     for k in 1..len {
         let inner_va = ctx.fw.offset_to_va(off) + k as u32;
-        if ctx.symbols.contains_key(&inner_va)
+        if ctx.symtab.symbols.contains_key(&inner_va)
             || ctx.annotations.labels.contains_key(&inner_va)
-            || ctx.name_strings.contains_key(&inner_va)
-            || ctx.plain_name_strings.contains_key(&inner_va)
+            || ctx.symtab.name_strings.contains_key(&inner_va)
+            || ctx.symtab.plain_name_strings.contains_key(&inner_va)
         {
             return true;
         }
@@ -2062,7 +2045,7 @@ fn has_named_label_inside(off: usize, len: usize, ctx: &OutputContext) -> bool {
 fn has_label_inside(off: usize, len: usize, ctx: &OutputContext, sym_map: &SymbolMap) -> bool {
     for k in 1..len {
         let inner_va = ctx.fw.offset_to_va(off) + k as u32;
-        if ctx.symbols.contains_key(&inner_va)
+        if ctx.symtab.symbols.contains_key(&inner_va)
             || ctx.annotations.labels.contains_key(&inner_va)
             || sym_map.is_known_va(inner_va)
         {
@@ -2320,13 +2303,8 @@ fn collect_data_pointer_targets(
 /// bytes), which suppresses the `L_0x…` reference, but the label must still
 /// be defined so NASM resolves it without emitting an R_386_PC8 relocation.
 pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) {
-    let bootstrap_map = SymbolMap {
-        by_va: ctx.symbols,
-        labels: &ctx.annotations.labels,
-        auto_labels: &HashSet::new(),
-        name_strings: ctx.name_strings,
-        plain_name_strings: ctx.plain_name_strings,
-    };
+    let no_labels = HashSet::new();
+    let bootstrap_map = ctx.symbol_map(&no_labels);
     let branch_targets = collect_branch_targets(ctx, &bootstrap_map);
     let mut labels = branch_targets.clone();
     collect_data_pointer_targets(ctx, &bootstrap_map, &mut labels);
@@ -2341,8 +2319,8 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) 
     // but the data word that pointed here is consumed by the VXSYM/SMV macro
     // emitter; the resulting `dd L_0x...` reference never appears in the output,
     // leaving the auto-label orphaned.
-    let entries = (ctx.symtab_entries.keys().map(|&o| (o, 16)))
-        .chain(ctx.smv_entries.keys().map(|&o| (o, 24)));
+    let entries = (ctx.symtab.entries.keys().map(|&o| (o, 16)))
+        .chain(ctx.symtab.smv_entries.keys().map(|&o| (o, 24)));
     for (entry_off, size) in entries {
         let start_va = ctx.fw.offset_to_va(entry_off);
         if !branch_targets.contains(&start_va) {

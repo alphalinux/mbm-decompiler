@@ -6,13 +6,13 @@
 //! queue, so internal (non-exported) functions reachable from exported ones are
 //! also discovered.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Range;
 
 use iced_x86::{Instruction, Mnemonic};
 
 use crate::firmware::{Firmware, cstring_len, is_str_byte, read_dwords, read_u32_le, text_run_len};
-use crate::vxworks::{SYM_TYPE_TEXT, Symbol, SymtabEntry, is_text_data_symbol};
+use crate::vxworks::SymbolTable;
 use crate::x86::{
     get_branch_target, is_block_terminator, is_call, is_conditional_branch, is_loope_or_loopne,
 };
@@ -336,13 +336,7 @@ const MIN_STRING_LEN: usize = 8;
 /// Byte map of the content offsets that `discover_uncovered_code` must never
 /// classify as code: data whose bytes happen to decode as a plausible
 /// instruction run.
-pub fn protected_offsets(
-    fw: &Firmware,
-    symbols: &BTreeMap<u32, Symbol>,
-    symtab_entries: &BTreeMap<usize, SymtabEntry>,
-    name_strings: &HashMap<u32, String>,
-    plain_name_strings: &HashMap<u32, String>,
-) -> Vec<bool> {
+pub fn protected_offsets(fw: &Firmware, symtab: &SymbolTable) -> Vec<bool> {
     let content = &fw.content;
     let len = content.len();
     let mut protected = vec![false; len];
@@ -356,16 +350,17 @@ pub fn protected_offsets(
     // VxWorks name strings: ASCII symbol name bytes decode as 8+
     // valid x86 instructions (e.g. `_ctable_verbose` → arpl/insb/jcc/…) and
     // the heuristic would misclassify them without this guard.
-    for (&va, name) in name_strings {
-        // Format: underscore + name + NUL
+    // An `_identifier\0` string holds the name, its `_` and its NUL; a plain
+    // one the name and its NUL.
+    let names = (symtab.name_strings.iter().map(|(va, n)| (va, n.len() + 2))).chain(
+        symtab
+            .plain_name_strings
+            .iter()
+            .map(|(va, n)| (va, n.len() + 1)),
+    );
+    for (&va, n) in names {
         if let Some(off) = fw.va_to_offset(va) {
-            protect(off..off + 1 + name.len() + 1);
-        }
-    }
-    for (&va, name) in plain_name_strings {
-        // Format: name + NUL
-        if let Some(off) = fw.va_to_offset(va) {
-            protect(off..off + name.len() + 1);
+            protect(off..off + n);
         }
     }
     // Protect C-string literals referenced as data pointers anywhere in the
@@ -455,7 +450,7 @@ pub fn protected_offsets(
     // The name_ptr field bytes often decode as valid x86 instructions
     // (e.g. 0x23 0xff = `and edi,edi`); discover_uncovered_code would
     // misclassify whole entries as unreachable code without this guard.
-    for &off in symtab_entries.keys() {
+    for &off in symtab.entries.keys() {
         protect(off..off + 16);
     }
     // Protect emu387 instruction emulator dispatch table entries (16-byte EMU387_ENTRY records).
@@ -472,9 +467,9 @@ pub fn protected_offsets(
     // static data members (_ClassName$memberName). All of these have bytes
     // that decode as 8+ valid x86 instructions but are not real code.
     // Protect each such symbol's region [sym_va, next_sym_va).
-    let mut syms = symbols.iter().peekable();
+    let mut syms = symtab.symbols.iter().peekable();
     while let Some((&va, sym)) = syms.next() {
-        if sym.sym_type == SYM_TYPE_TEXT && !is_text_data_symbol(&sym.name) {
+        if sym.is_code() {
             continue;
         }
         let Some(start_off) = fw.va_to_offset(va) else {

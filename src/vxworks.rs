@@ -28,6 +28,13 @@ pub struct Symbol {
     pub sym_type: SymType,
 }
 
+impl Symbol {
+    /// True for a TEXT symbol that names code rather than data.
+    pub fn is_code(&self) -> bool {
+        self.sym_type == SYM_TYPE_TEXT && !is_text_data_symbol(&self.name)
+    }
+}
+
 /// A single raw symbol table entry, keyed by its content offset.
 /// Needed alongside `BTreeMap<u32, Symbol>` so alias entries (multiple
 /// entries with the same value-VA) all get their offsets recorded.
@@ -51,26 +58,25 @@ pub struct SmvEntry {
     pub initializer: u32,
 }
 
+/// The VxWorks symbol table embedded in the firmware.
+pub struct SymbolTable {
+    /// Symbols keyed by value-VA for name lookups (last alias wins).
+    pub symbols: BTreeMap<u32, Symbol>,
+    /// Entries keyed by content offset for VXSYM emission (all entries
+    /// recorded, including aliases that share a value-VA).
+    pub entries: BTreeMap<usize, SymtabEntry>,
+    /// SMV entries keyed by content offset for SMV emission.
+    pub smv_entries: BTreeMap<usize, SmvEntry>,
+    /// Each `_identifier\0` string's start VA mapped to the identifier
+    /// (without the leading `_`).
+    pub name_strings: HashMap<u32, String>,
+    /// Each plain `identifier\0` string's start VA (no leading `_`)
+    /// referenced by an SMV entry, mapped to the identifier.
+    pub plain_name_strings: HashMap<u32, String>,
+}
+
 /// Parse all symbols from the VxWorks symbol table embedded in the firmware.
-///
-/// Returns:
-/// - `BTreeMap<u32, Symbol>` keyed by value-VA for name lookups (last alias wins).
-/// - `BTreeMap<usize, SymtabEntry>` keyed by entry content-offset for VXSYM emission
-///   (all entries recorded, including aliases that share a value-VA).
-/// - `BTreeMap<usize, SmvEntry>` keyed by entry content-offset for SMV emission.
-/// - `HashMap<u32, String>` mapping each `_identifier\0` string's start VA to the
-///   identifier (without the leading `_`). Used to emit `.asciz` in the output.
-/// - `HashMap<u32, String>` mapping each plain `identifier\0` string's start VA
-///   (no leading `_`) referenced by an SMV entry to the identifier string.
-pub fn parse_symbol_table(
-    fw: &Firmware,
-) -> (
-    BTreeMap<u32, Symbol>,
-    BTreeMap<usize, SymtabEntry>,
-    BTreeMap<usize, SmvEntry>,
-    HashMap<u32, String>,
-    HashMap<u32, String>,
-) {
+pub fn parse_symbol_table(fw: &Firmware) -> SymbolTable {
     // Step 1: collect every "_identifier\0" string and its VA.
     let mut name_va_map: HashMap<u32, String> = HashMap::new();
 
@@ -236,14 +242,20 @@ pub fn parse_symbol_table(
         name_va_map.len(),
         smv_plain_names.len()
     );
-    (symbols, entries, smv_entries, name_va_map, smv_plain_names)
+    SymbolTable {
+        symbols,
+        entries,
+        smv_entries,
+        name_strings: name_va_map,
+        plain_name_strings: smv_plain_names,
+    }
 }
 
 /// True if a TEXT-typed symbol holds data rather than code: a vtable
 /// (`_vt$Class`) or a C++ static data member (`_Class$member`, e.g.
 /// `_7filebuf$openprot`). Destructors (`_$_Class`) and module initializers
 /// (`_GLOBAL_$...`) also contain `$` but are code.
-pub fn is_text_data_symbol(name: &str) -> bool {
+fn is_text_data_symbol(name: &str) -> bool {
     name.contains('$') && !name.starts_with("_$_") && !name.starts_with("_GLOBAL_$")
 }
 
