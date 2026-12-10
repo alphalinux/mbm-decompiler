@@ -14,7 +14,7 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use crate::firmware::{
     Firmware, aligned_dwords, cstring_len, is_str_byte, read_dwords, read_u32_le, text_run_len,
 };
-use crate::vxworks::SymbolTable;
+use crate::vxworks::{SYMTAB_ENTRY_LEN, SymbolTable};
 use crate::x86::{
     get_branch_target, immediates, is_block_terminator, is_branch, is_conditional_branch,
 };
@@ -329,21 +329,37 @@ const MIN_STRING_LEN: usize = 8;
 /// classify as code: data whose bytes happen to decode as a plausible
 /// instruction run.
 pub fn protected_offsets(fw: &Firmware, symtab: &SymbolTable) -> Vec<bool> {
-    let content = &fw.content;
-    let len = content.len();
-    let mut protected = vec![false; len];
-    let mut protect = |r: Range<usize>| {
-        let end = r.end.min(len);
-        if r.start < end {
-            protected[r.start..end].fill(true);
-        }
-    };
+    let mut p = Protected(vec![false; fw.content.len()]);
+    protect_symbol_names(&mut p, fw, symtab);
+    protect_pointed_strings(&mut p, fw);
+    protect_text_runs(&mut p, fw);
+    protect_va_tables(&mut p, fw);
+    protect_u16_tables(&mut p, fw);
+    protect_symtab_entries(&mut p, symtab);
+    protect_emu387_entries(&mut p, fw);
+    protect_data_symbols(&mut p, fw, symtab);
+    p.0
+}
 
-    // VxWorks name strings: ASCII symbol name bytes decode as 8+
-    // valid x86 instructions (e.g. `_ctable_verbose` -> arpl/insb/jcc/...) and
-    // the heuristic would misclassify them without this guard.
-    // An `_identifier\0` string holds the name, its `_` and its NUL; a plain
-    // one the name and its NUL.
+/// The byte map `protected_offsets` builds.
+struct Protected(Vec<bool>);
+
+impl Protected {
+    /// Mark `r`, clipped to the content, as never code.
+    fn protect(&mut self, r: Range<usize>) {
+        let end = r.end.min(self.0.len());
+        if r.start < end {
+            self.0[r.start..end].fill(true);
+        }
+    }
+}
+
+/// VxWorks name strings: ASCII symbol name bytes decode as 8+ valid x86
+/// instructions (e.g. `_ctable_verbose` -> arpl/insb/jcc/...) and the
+/// heuristic would misclassify them without this guard. An `_identifier\0`
+/// string holds the name, its `_` and its NUL; a plain one the name and its
+/// NUL.
+fn protect_symbol_names(p: &mut Protected, fw: &Firmware, symtab: &SymbolTable) {
     let names = (symtab.name_strings.iter().map(|(va, n)| (va, n.len() + 2))).chain(
         symtab
             .plain_name_strings
@@ -352,40 +368,55 @@ pub fn protected_offsets(fw: &Firmware, symtab: &SymbolTable) -> Vec<bool> {
     );
     for (&va, n) in names {
         if let Some(off) = fw.va_to_offset(va) {
-            protect(off..off + n);
+            p.protect(off..off + n);
         }
     }
-    // Protect C-string literals referenced as data pointers anywhere in the
-    // firmware. Log-message strings like "in InTTx, writing char out to fifo\n"
-    // reside in uncovered regions whose bytes decode as 8+ valid x86 instructions
-    // (printable ASCII maps to arithmetic/branch opcodes), causing
-    // discover_uncovered_code to misclassify them as unreachable code.
-    // Scan every 4-byte window for firmware-range values that point to
-    // null-terminated printable-ASCII strings (at least 2 chars before the NUL).
+}
+
+/// C-string literals referenced as data pointers anywhere in the firmware.
+/// Log-message strings like "in InTTx, writing char out to fifo\n" reside in
+/// uncovered regions whose bytes decode as 8+ valid x86 instructions
+/// (printable ASCII maps to arithmetic/branch opcodes), causing
+/// discover_uncovered_code to misclassify them as unreachable code. Scan
+/// every 4-byte window for firmware-range values that point to
+/// null-terminated printable-ASCII strings (at least 2 chars before the NUL).
+fn protect_pointed_strings(p: &mut Protected, fw: &Firmware) {
+    let content = &fw.content;
+    let len = fw.content.len();
     for off in 0..len.saturating_sub(3) {
         if let Some(str_off) = fw.va_to_offset(read_u32_le(content, off))
             && let Some(n) = cstring_len(content, str_off, 2, is_str_byte)
         {
-            protect(str_off..str_off + n);
+            p.protect(str_off..str_off + n);
         }
     }
-    // Protect any run of MIN_STRING_LEN or more printable-ASCII bytes
-    // (including \t\r\n), regardless of the terminator, plus a trailing NUL.
-    // Such byte sequences (e.g. "Copyright 1984-1996 Wind River Systems,
-    // Inc.") decode as 8+ valid x86 instructions and would otherwise be
-    // misclassified as unreachable code.
+}
+
+/// Any run of MIN_STRING_LEN or more printable-ASCII bytes (including
+/// \t\r\n), regardless of the terminator, plus a trailing NUL. Such byte
+/// sequences (e.g. "Copyright 1984-1996 Wind River Systems, Inc.") decode as
+/// 8+ valid x86 instructions and would otherwise be misclassified as
+/// unreachable code.
+fn protect_text_runs(p: &mut Protected, fw: &Firmware) {
+    let content = &fw.content;
+    let len = fw.content.len();
     let mut off = 0;
     while off < len {
         let n = text_run_len(content, off, is_str_byte);
         if n >= MIN_STRING_LEN {
-            protect(off..off + n + usize::from(content.get(off + n) == Some(&0)));
+            p.protect(off..off + n + usize::from(content.get(off + n) == Some(&0)));
         }
         off += n.max(1);
     }
-    // Protect runs of >= 3 consecutive 4-byte-aligned firmware VA values.
-    // Such arrays (switch/dispatch jump tables) decode as short "instructions"
-    // (clc, pop ss, adc al, ...) but are data; classifying them as code causes
-    // wrong instruction boundaries and size mismatches in the output.
+}
+
+/// Runs of >= 3 consecutive 4-byte-aligned firmware VA values. Such arrays
+/// (switch/dispatch jump tables) decode as short "instructions" (clc, pop ss,
+/// adc al, ...) but are data; classifying them as code causes wrong
+/// instruction boundaries and size mismatches in the output.
+fn protect_va_tables(p: &mut Protected, fw: &Firmware) {
+    let content = &fw.content;
+    let len = fw.content.len();
     let mut i = 0;
     while i + 4 <= len {
         let mut j = i;
@@ -405,16 +436,19 @@ pub fn protected_offsets(fw: &Firmware, symtab: &SymbolTable) -> Vec<bool> {
             start += 4;
         }
         if j - start >= 3 * 4 {
-            protect(start..j);
+            p.protect(start..j);
         }
         i = j.max(i + 4);
     }
-    // Protect runs of >= 8 consecutive 2-byte LE values with a constant
-    // non-zero high byte (e.g. 0xe000, 0xe001, ..., 0xe0ff). Such tables
-    // decode as valid x86 sequences (loopne, add variants, ...) but are
-    // structured data, not code. A run of one repeated byte is
-    // padding (0x90, 0xcc), which is left alone. Pairs are read at both
-    // byte alignments.
+}
+
+/// Runs of >= 8 consecutive 2-byte LE values with a constant non-zero high
+/// byte (e.g. 0xe000, 0xe001, ..., 0xe0ff), at either byte alignment. Such
+/// tables decode as valid x86 sequences (loopne, add variants, ...) but are
+/// structured data, not code. A run of one repeated byte is padding (0x90,
+/// 0xcc), which is left alone.
+fn protect_u16_tables(p: &mut Protected, fw: &Firmware) {
+    let content = &fw.content;
     for phase in 0..2 {
         let mut pairs = content[phase..]
             .as_chunks::<2>()
@@ -434,31 +468,41 @@ pub fn protected_offsets(fw: &Firmware, symtab: &SymbolTable) -> Vec<bool> {
                 end += 1;
             }
             if end - start >= 8 && !uniform {
-                protect(phase + 2 * start..phase + 2 * end);
+                p.protect(phase + 2 * start..phase + 2 * end);
             }
         }
     }
-    // Protect VxWorks symbol table entries (16-byte VXSYM records).
-    // The name_ptr field bytes often decode as valid x86 instructions
-    // (e.g. 0x23 0xff = `and edi,edi`); discover_uncovered_code would
-    // misclassify whole entries as unreachable code without this guard.
+}
+
+/// VxWorks symbol table entries (VXSYM records). The name_ptr field bytes
+/// often decode as valid x86 instructions (e.g. 0x23 0xff = `and edi,edi`);
+/// discover_uncovered_code would misclassify whole entries as unreachable
+/// code without this guard.
+fn protect_symtab_entries(p: &mut Protected, symtab: &SymbolTable) {
     for &off in symtab.entries.keys() {
-        protect(off..off + 16);
+        p.protect(off..off + SYMTAB_ENTRY_LEN);
     }
-    // Protect emu387 instruction emulator dispatch table entries (16-byte EMU387_ENTRY records).
-    // Layout: {mnemonic_ptr, opcode, flags, mask}. The flags dword (e.g.
-    // 0x40000000 = bytes 00 00 00 40) and mask dword decode as valid
-    // instructions; without protection discover_uncovered_code classifies
-    // the entry as code and blocks the EMU387_ENTRY macro emitter.
+}
+
+/// Emu387 instruction emulator dispatch table entries (16-byte EMU387_ENTRY
+/// records). Layout: {mnemonic_ptr, opcode, flags, mask}. The flags dword
+/// (e.g. 0x40000000 = bytes 00 00 00 40) and mask dword decode as valid
+/// instructions; without protection discover_uncovered_code classifies the
+/// entry as code and blocks the EMU387_ENTRY macro emitter.
+fn protect_emu387_entries(p: &mut Protected, fw: &Firmware) {
+    let len = fw.content.len();
     for off in (0..len.saturating_sub(15)).step_by(4) {
         if is_emu387_entry(fw, off) {
-            protect(off..off + 16);
+            p.protect(off..off + 16);
         }
     }
-    // Protect non-TEXT data symbol regions, _vt$* vtable regions, and C++
-    // static data members (_ClassName$memberName). All of these have bytes
-    // that decode as 8+ valid x86 instructions but are not real code.
-    // Protect each such symbol's region [sym_va, next_sym_va).
+}
+
+/// Non-TEXT data symbol regions, _vt$* vtable regions, and C++ static data
+/// members (_ClassName$memberName), each from its symbol to the next. All of
+/// these have bytes that decode as 8+ valid x86 instructions but are not code.
+fn protect_data_symbols(p: &mut Protected, fw: &Firmware, symtab: &SymbolTable) {
+    let len = fw.content.len();
     let mut syms = symtab.symbols.iter().peekable();
     while let Some((&va, sym)) = syms.next() {
         if sym.is_code() {
@@ -471,9 +515,8 @@ pub fn protected_offsets(fw: &Firmware, symtab: &SymbolTable) -> Vec<bool> {
             .peek()
             .and_then(|&(&next_va, _)| fw.va_to_offset(next_va))
             .unwrap_or(len);
-        protect(start_off..end_off);
+        p.protect(start_off..end_off);
     }
-    protected
 }
 
 /// Scan uncovered byte spans for unreachable 32-bit code via linear disassembly.
