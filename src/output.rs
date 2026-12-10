@@ -97,6 +97,12 @@ impl<'a> OutputContext<'a> {
         }
     }
 
+    /// The assembler name of the symbol `raw_name` at `va`: its
+    /// annotated name if it has one, made safe for NASM.
+    fn sym_name(&self, va: u32, raw_name: &str) -> String {
+        sanitize_sym(self.annotations.function_name(va, raw_name))
+    }
+
     /// This context with `auto_labels`.
     pub fn with_auto_labels(&self, auto_labels: &'a HashSet<u32>) -> Self {
         Self {
@@ -288,6 +294,12 @@ fn db_line(bytes: &[u8]) -> String {
     format!("db\t{}", hex.join(", "))
 }
 
+/// `vals` as comma-separated zero-padded hex dwords.
+fn hex_list(vals: &[u32]) -> String {
+    let hex: Vec<String> = vals.iter().map(|v| format!("{v:#010x}")).collect();
+    hex.join(", ")
+}
+
 /// The name in a fixed-size, NUL-padded name field: the bytes before the
 /// first NUL, if each satisfies `name_byte` and only NULs follow.
 fn padded_name(field: &[u8], name_byte: impl Fn(u8) -> bool) -> Option<&[u8]> {
@@ -407,6 +419,11 @@ impl RowSite<'_> {
                 .has_named_label_inside(self.ctx.fw.offset_to_va(self.off), n)
     }
 
+    /// The `N` dwords at `off`, if they fit as a row by `fits_named`.
+    fn named_dwords<const N: usize>(&self) -> Option<[u32; N]> {
+        self.fits_named(4 * N).then(|| self.dwords())
+    }
+
     fn dwords<const N: usize>(&self) -> [u32; N] {
         read_dwords(&self.ctx.fw.content, self.off)
     }
@@ -518,14 +535,11 @@ impl RowSite<'_> {
     /// PHYS_MEM_DESC_DUMMY, an unused all-ones slot. The addresses are
     /// physical memory, not firmware VAs, so they stay numeric.
     fn phys_mem_desc(&self) -> Option<DataRow> {
-        if !self.fits_named(20) {
-            return None;
-        }
-        let d: [u32; 5] = self.dwords();
+        let d: [u32; 5] = self.named_dwords()?;
         if d == [u32::MAX; 5] {
             return Some(DataRow::new(20, "PHYS_MEM_DESC_DUMMY".to_string()));
         }
-        let args = d.map(|v| format!("{v:#010x}")).join(", ");
+        let args = hex_list(&d);
         Some(DataRow::new(20, format!("PHYS_MEM_DESC\t{args}")))
     }
 
@@ -563,7 +577,7 @@ impl RowSite<'_> {
                     // Name the labels as emitted, not the raw VxWorks
                     // names, which an annotation or sanitize_sym may
                     // have changed.
-                    let label = |va, raw| sanitize_sym(self.ctx.annotations.function_name(va, raw));
+                    let label = |va, raw| self.ctx.sym_name(va, raw);
                     let this = label(self.sym.va, self.sym.name);
                     let base = label(base_va, base);
                     Some(if div == 1 {
@@ -716,10 +730,7 @@ impl RowSite<'_> {
     /// protrej, printpkt, name_ptr}: 0 < protocol_id < 0x10000, four named
     /// handlers, and a name string VA.
     fn ppp_entry(&self) -> Option<DataRow> {
-        if !self.fits_named(24) {
-            return None;
-        }
-        let d: [u32; 6] = self.dwords();
+        let d: [u32; 6] = self.named_dwords()?;
         let symbols = &self.ctx.symtab.symbols;
         let is_ppp_entry = d[0] > 0
             && d[0] < 0x10000
@@ -818,10 +829,7 @@ impl RowSite<'_> {
     /// PMUS_ENTRY: 3-dword pmus command table row {command_code, handler,
     /// reserved}: a large command code, a named handler, and 0.
     fn pmus_entry(&self) -> Option<DataRow> {
-        if !self.fits_named(12) {
-            return None;
-        }
-        let d: [u32; 3] = self.dwords();
+        let d: [u32; 3] = self.named_dwords()?;
         let symbols = &self.ctx.symtab.symbols;
         (d[0] > 0x10000 && symbols.contains_key(&d[1]) && d[2] == 0).then(|| {
             let text = format!("PMUS_ENTRY\t{:#010x}, {}", d[0], self.name(d[1]));
@@ -862,7 +870,7 @@ impl RowSite<'_> {
         let content = &self.ctx.fw.content;
         let name = padded_name(&content[self.off + 48..self.off + 64], is_printable)?;
         let dwords: [u32; 11] = read_dwords(content, self.off + 4);
-        let args = dwords.map(|d| format!("{d:#010x}")).join(", ");
+        let args = hex_list(&dwords);
         let name = escape_for_nasm(name);
         Some(DataRow::new(64, format!("LM80_ENTRY\t{args}, {name}")))
     }
@@ -870,147 +878,140 @@ impl RowSite<'_> {
     /// The row at `off` of the table that `sym.name` identifies, if it has
     /// one and the bytes at `off` form a row of it.
     fn named_table_row(&self) -> Option<DataRow> {
-        let (ctx, off) = (self.ctx, self.off);
         match self.sym.name {
             s if s.starts_with("_vt$") => self.vtable_entry(),
             s if s.starts_with("FRUS_") => self.fru_row(),
             "pmuscmdtbl" => self.pmus_entry(),
-            // FL_DIR_ENTRY: 32-byte flash partition descriptor.
-            // Layout: dd base_offset; 20B null-padded name; dd type; dd size_mask.
-            "flDirLayout" if self.fits_named(32) => {
-                let d: [u32; 8] = self.dwords();
-                let name_field = &ctx.fw.content[off + 4..off + 24];
-                let fl_name =
-                    padded_name(name_field, |b| b.is_ascii_graphic()).filter(|n| !n.is_empty())?;
-                let fl_name = escape_for_nasm(fl_name);
-                let text = format!(
-                    "FL_DIR_ENTRY\t{:#010x}, {:#010x}, {:#010x}, {fl_name}",
-                    d[0], d[6], d[7]
-                );
-                Some(DataRow::new(32, text))
-            }
-            // DIAG_ENTRY: 5-dword diagnostic table row {group, id, func, period, enabled}.
-            "diagtbl" if self.fits_named(20) => {
-                let d: [u32; 5] = self.dwords();
-                (self.is_va(d[2]) && d[0] < 0x10000 && d[1] < 0x10000 && d[4] <= 1).then(|| {
-                    let text = format!(
-                        "DIAG_ENTRY\t{:#010x}, {:#010x}, {}, {:#010x}, {:#010x}",
-                        d[0],
-                        d[1],
-                        self.name(d[2]),
-                        d[3],
-                        d[4]
-                    );
-                    DataRow::new(20, text).kind(Row::Diag)
-                })
-            }
-            // DISPATCH_ENTRY: 2-dword dispatch row {group_id, handler}.
-            "dumppkt_group_dispatch_tbl" if self.fits_named(8) => {
-                let d: [u32; 2] = self.dwords();
-                (d[0] < 0x100 && self.is_va(d[1])).then(|| {
-                    let text = format!("DISPATCH_ENTRY\t{:#010x}, {}", d[0], self.name(d[1]));
-                    DataRow::new(8, text)
-                })
-            }
-            // DBELEMENT_ENTRY: 5-dword element lookup row {id, f2, f3, f4, handler}.
-            "dbElementLkup" if self.fits_named(20) => {
-                let d: [u32; 5] = self.dwords();
-                let is_entry = d[0] <= 0x20 && d[1] <= 4 && d[2] <= 1 && d[3] <= 2;
-                (is_entry && self.is_va(d[4])).then(|| {
-                    let text = format!(
-                        "DBELEMENT_ENTRY\t{:#010x}, {:#010x}, {:#010x}, {:#010x}, {}",
-                        d[0],
-                        d[1],
-                        d[2],
-                        d[3],
-                        self.name(d[4])
-                    );
-                    DataRow::new(20, text)
-                })
-            }
-            // PCO_CMD_ENTRY / PCO_CMD_SENTINEL: 3-dword PCO command table row or terminator.
-            "PcoCmdTbl" if self.fits_named(12) => {
-                let d: [u32; 3] = self.dwords();
-                if d == [0; 3] {
-                    Some(DataRow::new(12, "PCO_CMD_SENTINEL".to_string()))
-                } else {
-                    (d[0] > 0x10000 && self.is_va(d[1]) && d[2] == 0).then(|| {
-                        let text = format!("PCO_CMD_ENTRY\t{:#010x}, {}", d[0], self.name(d[1]));
-                        DataRow::new(12, text)
-                    })
-                }
-            }
-            // OCP_ENTRY: 3-dword OCP type dispatch row {type_code, 0, handler}.
-            "ocp_initialized" if self.fits_named(12) => {
-                let d: [u32; 3] = self.dwords();
-                (d[0] >> 24 == 0x02 && d[1] == 0 && self.is_va(d[2])).then(|| {
-                    let text = format!("OCP_ENTRY\t{:#010x}, {}", d[0], self.name(d[2]));
-                    DataRow::new(12, text)
-                })
-            }
-            // STAT_ENTRY: 4-dword statistics table row {0, name_ptr, stat_code, 0}.
-            // The table has no terminator row; mark its end where a symbol follows.
-            "statTbl" if self.fits_named(16) => {
-                let d: [u32; 4] = self.dwords();
-                (d[0] == 0 && self.is_va(d[1]) && d[2] != 0 && d[3] == 0).then(|| {
-                    let mut text = format!("STAT_ENTRY\t{}, {:#010x}", self.name(d[1]), d[2]);
-                    if ctx
-                        .symtab
-                        .symbols
-                        .contains_key(&ctx.fw.offset_to_va(off + 16))
-                    {
-                        text.push_str("\n\t; end of statTbl");
-                    }
-                    DataRow::new(16, text)
-                })
-            }
-            // MBM_ENTRY: 6-dword MBM parameter row {id, enabled, type, value, d4, d5}.
-            "mbm_table" | "blank_table" if self.fits_named(24) => {
-                let d: [u32; 6] = self.dwords();
-                (d[0] < 0x10000).then(|| {
-                    DataRow::new(
-                        24,
-                        format!("MBM_ENTRY\t{}", d.map(|v| format!("{v:#010x}")).join(", ")),
-                    )
-                })
-            }
-            // diag_param_labels rows: 13 dwords {group, id, name, count,
-            // params[8], link}. DIAG_PARAM takes the first `count` params,
-            // and the rest must be zero. DIAG_PARAM_DEFAULT is the catch-all row:
-            // group, id, count and link zero, and all 8 params the same handler.
-            "diag_param_labels" if self.fits_named(52) => {
-                let d: [u32; 13] = self.dwords();
-                let count = d[3] as usize;
-                if d[0] < 0x10000
-                    && count <= 8
-                    && self.is_va(d[2])
-                    && (count..8).all(|i| d[4 + i] == 0)
-                {
-                    // group, id, name, params[0..count], link
-                    let mut args = vec![
-                        format!("{:#010x}", d[0]),
-                        format!("{:#010x}", d[1]),
-                        self.name(d[2]),
-                    ];
-                    args.extend(d[4..4 + count].iter().map(|&p| self.name(p)));
-                    args.push(self.name(d[12]));
-                    let text = format!("DIAG_PARAM\t{}", args.join(", "));
-                    Some(DataRow::new(52, text))
-                } else if d[0] == 0
-                    && d[1] == 0
-                    && count == 0
-                    && d[12] == 0
-                    && d[4] != 0
-                    && d[4..12].iter().all(|&p| p == d[4])
-                {
-                    let (name, handler) = (self.name(d[2]), self.name(d[4]));
-                    let text = format!("DIAG_PARAM_DEFAULT\t{name}, {handler}");
-                    Some(DataRow::new(52, text))
-                } else {
-                    None
-                }
-            }
+            "flDirLayout" => self.fl_dir_entry(),
+            "diagtbl" => self.diag_entry(),
+            "dumppkt_group_dispatch_tbl" => self.dispatch_entry(),
+            "dbElementLkup" => self.dbelement_entry(),
+            "PcoCmdTbl" => self.pco_cmd_entry(),
+            "ocp_initialized" => self.ocp_entry(),
+            "statTbl" => self.stat_entry(),
+            "mbm_table" | "blank_table" => self.mbm_entry(),
+            "diag_param_labels" => self.diag_param(),
             _ => None,
+        }
+    }
+
+    /// FL_DIR_ENTRY: 32-byte flash partition descriptor.
+    /// Layout: dd base_offset; 20B null-padded name; dd type; dd size_mask.
+    fn fl_dir_entry(&self) -> Option<DataRow> {
+        let d: [u32; 8] = self.named_dwords()?;
+        let name_field = &self.ctx.fw.content[self.off + 4..self.off + 24];
+        let fl_name =
+            padded_name(name_field, |b| b.is_ascii_graphic()).filter(|n| !n.is_empty())?;
+        let fl_name = escape_for_nasm(fl_name);
+        let text = format!("FL_DIR_ENTRY\t{}, {fl_name}", hex_list(&[d[0], d[6], d[7]]));
+        Some(DataRow::new(32, text))
+    }
+
+    /// DIAG_ENTRY: 5-dword diagnostic table row {group, id, func, period, enabled}.
+    fn diag_entry(&self) -> Option<DataRow> {
+        let d: [u32; 5] = self.named_dwords()?;
+        (self.is_va(d[2]) && d[0] < 0x10000 && d[1] < 0x10000 && d[4] <= 1).then(|| {
+            let text = format!(
+                "DIAG_ENTRY\t{}, {}, {}",
+                hex_list(&d[..2]),
+                self.name(d[2]),
+                hex_list(&d[3..])
+            );
+            DataRow::new(20, text).kind(Row::Diag)
+        })
+    }
+
+    /// DISPATCH_ENTRY: 2-dword dispatch row {group_id, handler}.
+    fn dispatch_entry(&self) -> Option<DataRow> {
+        let d: [u32; 2] = self.named_dwords()?;
+        (d[0] < 0x100 && self.is_va(d[1])).then(|| {
+            let text = format!("DISPATCH_ENTRY\t{:#010x}, {}", d[0], self.name(d[1]));
+            DataRow::new(8, text)
+        })
+    }
+
+    /// DBELEMENT_ENTRY: 5-dword element lookup row {id, f2, f3, f4, handler}.
+    fn dbelement_entry(&self) -> Option<DataRow> {
+        let d: [u32; 5] = self.named_dwords()?;
+        let is_entry = d[0] <= 0x20 && d[1] <= 4 && d[2] <= 1 && d[3] <= 2;
+        (is_entry && self.is_va(d[4])).then(|| {
+            let text = format!(
+                "DBELEMENT_ENTRY\t{}, {}",
+                hex_list(&d[..4]),
+                self.name(d[4])
+            );
+            DataRow::new(20, text)
+        })
+    }
+
+    /// PCO_CMD_ENTRY / PCO_CMD_SENTINEL: 3-dword PCO command table row or
+    /// terminator.
+    fn pco_cmd_entry(&self) -> Option<DataRow> {
+        let d: [u32; 3] = self.named_dwords()?;
+        if d == [0; 3] {
+            return Some(DataRow::new(12, "PCO_CMD_SENTINEL".to_string()));
+        }
+        (d[0] > 0x10000 && self.is_va(d[1]) && d[2] == 0).then(|| {
+            let text = format!("PCO_CMD_ENTRY\t{:#010x}, {}", d[0], self.name(d[1]));
+            DataRow::new(12, text)
+        })
+    }
+
+    /// OCP_ENTRY: 3-dword OCP type dispatch row {type_code, 0, handler}.
+    fn ocp_entry(&self) -> Option<DataRow> {
+        let d: [u32; 3] = self.named_dwords()?;
+        (d[0] >> 24 == 0x02 && d[1] == 0 && self.is_va(d[2])).then(|| {
+            let text = format!("OCP_ENTRY\t{:#010x}, {}", d[0], self.name(d[2]));
+            DataRow::new(12, text)
+        })
+    }
+
+    /// STAT_ENTRY: 4-dword statistics table row {0, name_ptr, stat_code, 0}.
+    /// The table has no terminator row; mark its end where a symbol follows.
+    fn stat_entry(&self) -> Option<DataRow> {
+        let d: [u32; 4] = self.named_dwords()?;
+        (d[0] == 0 && self.is_va(d[1]) && d[2] != 0 && d[3] == 0).then(|| {
+            let mut text = format!("STAT_ENTRY\t{}, {:#010x}", self.name(d[1]), d[2]);
+            let next_va = self.ctx.fw.offset_to_va(self.off + 16);
+            if self.ctx.symtab.symbols.contains_key(&next_va) {
+                text.push_str("\n\t; end of statTbl");
+            }
+            DataRow::new(16, text)
+        })
+    }
+
+    /// MBM_ENTRY: 6-dword MBM parameter row {id, enabled, type, value, d4, d5}.
+    fn mbm_entry(&self) -> Option<DataRow> {
+        let d: [u32; 6] = self.named_dwords()?;
+        (d[0] < 0x10000).then(|| DataRow::new(24, format!("MBM_ENTRY\t{}", hex_list(&d))))
+    }
+
+    /// A diag_param_labels row: 13 dwords {group, id, name, count,
+    /// params[8], link}. DIAG_PARAM takes the first `count` params,
+    /// and the rest must be zero. DIAG_PARAM_DEFAULT is the catch-all row:
+    /// group, id, count and link zero, and all 8 params the same handler.
+    fn diag_param(&self) -> Option<DataRow> {
+        let d: [u32; 13] = self.named_dwords()?;
+        let count = d[3] as usize;
+        if d[0] < 0x10000 && count <= 8 && self.is_va(d[2]) && (count..8).all(|i| d[4 + i] == 0) {
+            // group, id, name, params[0..count], link
+            let mut args = vec![hex_list(&d[..2]), self.name(d[2])];
+            args.extend(d[4..4 + count].iter().map(|&p| self.name(p)));
+            args.push(self.name(d[12]));
+            let text = format!("DIAG_PARAM\t{}", args.join(", "));
+            Some(DataRow::new(52, text))
+        } else if d[0] == 0
+            && d[1] == 0
+            && count == 0
+            && d[12] == 0
+            && d[4] != 0
+            && d[4..12].iter().all(|&p| p == d[4])
+        {
+            let (name, handler) = (self.name(d[2]), self.name(d[4]));
+            let text = format!("DIAG_PARAM_DEFAULT\t{name}, {handler}");
+            Some(DataRow::new(52, text))
+        } else {
+            None
         }
     }
 
@@ -1249,48 +1250,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     let callers = collect_callers(ctx);
 
     out.push_str(PRELUDE);
-    // BSS symbols live in RAM (outside firmware image); define as absolute equates
-    // so VXSYM entries and data dd references can use their names.
-    let bss_syms: Vec<(u32, &str)> = (ctx.symtab.symbols.iter())
-        .filter(|(_, s)| s.sym_type == SYM_TYPE_BSS)
-        .map(|(&va, s)| (va, s.name.as_str()))
-        .collect();
-    emit_equ_block(
-        &mut out,
-        "BSS symbols (RAM addresses, outside firmware image)",
-        &bss_syms,
-    );
-
-    // Annotation labels outside the firmware VA range (e.g. BSS/RAM variables)
-    // are substituted into code but need an `equ` definition to be resolved.
-    let (mut mmcr_labels, ext_labels): (Labels, Labels) = (ctx.annotations.labels.iter())
-        .filter(|&(&va, _)| !ctx.fw.contains_va(va))
-        .map(|(&va, name)| (va, name.as_str()))
-        .partition(|&(va, _)| crate::mmcr::is_mmcr_reg(va));
-    mmcr_labels.sort_unstable();
-    emit_equ_block(
-        &mut out,
-        "AMD Elan SC520 MMCR registers (Register Set Manual, Table 1-1)",
-        &mmcr_labels,
-    );
-    // A labels.json name replaces the placeholder, so only a placeholder is
-    // still an unnamed variable.
-    let (mut ram_vars, mut ext_labels): (Labels, Labels) = ext_labels
-        .into_iter()
-        .partition(|&(va, name)| name == crate::labels::ram_var_name(va));
-    ext_labels.sort_unstable();
-    emit_equ_block(
-        &mut out,
-        "Annotation labels outside firmware image (RAM addresses)",
-        &ext_labels,
-    );
-    ram_vars.sort_unstable();
-    emit_equ_block(
-        &mut out,
-        "Unnamed static RAM variables (name them in labels.json)",
-        &ram_vars,
-    );
-
+    emit_equates(&mut out, ctx);
     writeln!(out, "section .text align=1").unwrap();
     writeln!(out).unwrap();
 
@@ -1316,23 +1276,8 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         let va = ctx.fw.offset_to_va(off);
 
         if let Some(sym) = ctx.symtab.symbols.get(&va) {
-            let name = sanitize_sym(ctx.annotations.function_name(va, &sym.name));
             current_sym = EnclosingSym::new(ctx, va, &sym.name);
-            writeln!(out).unwrap();
-
-            if let Some(desc) = ctx
-                .annotations
-                .functions
-                .get(&va)
-                .and_then(|f| f.description.as_deref())
-            {
-                writeln!(out, "; {name}: {desc}").unwrap();
-            } else {
-                writeln!(out, "; {name} [{va:#010x}]").unwrap();
-            }
-            if let Some(sites) = callers.get(&va) {
-                emit_xref(&mut out, ctx, sites);
-            }
+            emit_symbol_header(&mut out, ctx, va, &sym.name, callers.get(&va));
         }
         emit_label(&mut out, ctx, &sym_map, va);
 
@@ -1370,6 +1315,73 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     out
 }
 
+/// The `equ` blocks for the names of addresses outside the image.
+fn emit_equates(out: &mut String, ctx: &OutputContext) {
+    // BSS symbols live in RAM (outside firmware image); define as absolute equates
+    // so VXSYM entries and data dd references can use their names.
+    let bss_syms: Vec<(u32, &str)> = (ctx.symtab.symbols.iter())
+        .filter(|(_, s)| s.sym_type == SYM_TYPE_BSS)
+        .map(|(&va, s)| (va, s.name.as_str()))
+        .collect();
+    emit_equ_block(
+        out,
+        "BSS symbols (RAM addresses, outside firmware image)",
+        &bss_syms,
+    );
+
+    // Annotation labels outside the firmware VA range (e.g. BSS/RAM variables)
+    // are substituted into code but need an `equ` definition to be resolved.
+    let (mut mmcr_labels, ext_labels): (Labels, Labels) = (ctx.annotations.labels.iter())
+        .filter(|&(&va, _)| !ctx.fw.contains_va(va))
+        .map(|(&va, name)| (va, name.as_str()))
+        .partition(|&(va, _)| crate::mmcr::is_mmcr_reg(va));
+    mmcr_labels.sort_unstable();
+    emit_equ_block(
+        out,
+        "AMD Elan SC520 MMCR registers (Register Set Manual, Table 1-1)",
+        &mmcr_labels,
+    );
+    // A labels.json name replaces the placeholder, so only a placeholder is
+    // still an unnamed variable.
+    let (mut ram_vars, mut ext_labels): (Labels, Labels) = ext_labels
+        .into_iter()
+        .partition(|&(va, name)| name == crate::labels::ram_var_name(va));
+    ext_labels.sort_unstable();
+    emit_equ_block(
+        out,
+        "Annotation labels outside firmware image (RAM addresses)",
+        &ext_labels,
+    );
+    ram_vars.sort_unstable();
+    emit_equ_block(
+        out,
+        "Unnamed static RAM variables (name them in labels.json)",
+        &ram_vars,
+    );
+}
+
+/// The comment lines that open symbol `raw_name` at `va`: its name and
+/// description, and who calls it.
+fn emit_symbol_header(
+    out: &mut String,
+    ctx: &OutputContext,
+    va: u32,
+    raw_name: &str,
+    callers: Option<&Vec<u32>>,
+) {
+    let name = ctx.sym_name(va, raw_name);
+    writeln!(out).unwrap();
+    let desc = (ctx.annotations.functions.get(&va)).and_then(|f| f.description.as_deref());
+    if let Some(desc) = desc {
+        writeln!(out, "; {name}: {desc}").unwrap();
+    } else {
+        writeln!(out, "; {name} [{va:#010x}]").unwrap();
+    }
+    if let Some(sites) = callers {
+        emit_xref(out, ctx, sites);
+    }
+}
+
 /// True if the symbol at `va` holds a row of four 0xffffffff dwords at a dword offset
 /// from its start, before the next symbol.
 fn has_vc_sentinel(ctx: &OutputContext, va: u32) -> bool {
@@ -1396,7 +1408,7 @@ fn emit_xref(out: &mut String, ctx: &OutputContext, sites: &[u32]) {
         .take(MAX_SHOWN)
         .map(|&cva| match ctx.symtab.symbols.range(..=cva).next_back() {
             Some((&fva, s)) => {
-                let fname = sanitize_sym(ctx.annotations.function_name(fva, &s.name));
+                let fname = ctx.sym_name(fva, &s.name);
                 format!("{fname}+{:#x}", cva - fva)
             }
             None => format!("{cva:#010x}"),
@@ -1456,7 +1468,7 @@ fn emit_row(out: &mut String, sym_map: &SymbolMap, va: u32, row: &DataRow) {
 /// `name_for` and is marked `; dead` when it is in `dead_entries`.
 fn emit_label(out: &mut String, ctx: &OutputContext, sym_map: &SymbolMap, va: u32) {
     if let Some(sym) = ctx.symtab.symbols.get(&va) {
-        let name = sanitize_sym(ctx.annotations.function_name(va, &sym.name));
+        let name = ctx.sym_name(va, &sym.name);
         writeln!(out, "global\t{name}").unwrap();
         writeln!(out, "{name}:").unwrap();
     } else if let Some(name) = sym_map.name_for(va) {
@@ -1563,23 +1575,11 @@ fn emit_insn(
     let insns = &ctx.code.insns;
     let va = ctx.fw.offset_to_va(off);
     let insn_len = insn.len();
-    // A label inside the instruction: emit its bytes as `db` with the labels
-    // between them, so the row covers exactly `insn_len` bytes.
     if sym_map
         .first_label_inside(ctx.fw.offset_to_va(off), insn_len)
         .is_some()
     {
-        for k in 0..insn_len {
-            // The label at k=0 was already emitted by the top-of-loop block.
-            if k > 0 {
-                let inner_va = va + k as u32;
-                if ctx.symtab.symbols.contains_key(&inner_va) {
-                    writeln!(out).unwrap();
-                }
-                emit_label(out, ctx, sym_map, inner_va);
-            }
-            writeln!(out, "\t{}", db_line(&content[off + k..=off + k])).unwrap();
-        }
+        emit_split_insn(out, ctx, sym_map, off, insn_len);
         return insn_len;
     }
     let slice = &content[off..off + insn_len];
@@ -1603,22 +1603,21 @@ fn emit_insn(
     }
     let bits = insn_bits(insn);
     let formatted = format_instruction(insn, sym_map, slice, bits, ctx.loose_encoding);
-    let raw_hex: String = slice
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut raw_hex = String::new();
+    for (i, b) in slice.iter().enumerate() {
+        let sep = if i == 0 { "" } else { " " };
+        write!(raw_hex, "{sep}{b:02x}").unwrap();
+    }
     // Name a known EV7 CSR offset immediate after the bytes,
     // where tools/check_classification.py stops reading hex.
     // Likewise a standard PC I/O port.
     let next = insns.get(&(off + insn_len));
-    let raw_hex = match crate::csr::csr_immediate_name(insn) {
-        Some(name) => format!("{raw_hex}  {name}"),
-        None => match crate::ioport::io_port_name(insn, next, sym_map) {
-            Some(name) => format!("{raw_hex}  {name}"),
-            None => raw_hex,
-        },
-    };
+    let name = crate::csr::csr_immediate_name(insn)
+        .map(str::to_string)
+        .or_else(|| crate::ioport::io_port_name(insn, next, sym_map));
+    if let Some(name) = name {
+        write!(raw_hex, "  {name}").unwrap();
+    }
     // If a branch/call target has no label, NASM emits an
     // R_386_PC8/PC32 relocation against the NULL symbol, which
     // the linker cannot resolve. Force raw bytes in that case.
@@ -1644,6 +1643,27 @@ fn emit_insn(
         emit_raw_with_syms(slice, insn, sym_map, &cmt, out);
     }
     insn_len
+}
+
+/// Emit the `len` bytes of the instruction at `off` as one `db` each, with
+/// the labels inside it between them. The label at `off` is already out.
+fn emit_split_insn(
+    out: &mut String,
+    ctx: &OutputContext,
+    sym_map: &SymbolMap,
+    off: usize,
+    len: usize,
+) {
+    for k in 0..len {
+        if k > 0 {
+            let inner_va = ctx.fw.offset_to_va(off + k);
+            if ctx.symtab.symbols.contains_key(&inner_va) {
+                writeln!(out).unwrap();
+            }
+            emit_label(out, ctx, sym_map, inner_va);
+        }
+        writeln!(out, "\t{}", db_line(&ctx.fw.content[off + k..=off + k])).unwrap();
+    }
 }
 
 /// Length of the LEA ESI alignment NOP at the start of `bytes`, which is
