@@ -22,6 +22,10 @@ use crate::x86::{
     nasm_re_encodes_identically,
 };
 
+/// The bytes of the STUB_FUNC macro: push ebp / mov ebp,esp /
+/// mov esp,ebp / pop ebp / ret.
+const STUB_FUNC_BYTES: &[u8] = &[0x55, 0x89, 0xe5, 0x89, 0xec, 0x5d, 0xc3];
+
 /// Fixed head of firmware.nasm: the file comment and the table macros.
 const PRELUDE: &str = include_str!("prelude.nasm");
 
@@ -147,13 +151,12 @@ OUTPUT_FORMAT("elf32-i386")
 OUTPUT_ARCH(i386)
 
 SECTIONS {{
-    . = {:#010x};
+    . = {base_va:#010x};
     .text : {{
         *(.text)
     }}
 }}
-"#,
-        base_va
+"#
     );
     std::fs::write(path, lds).with_context(|| format!("Writing {}", path.display()))
 }
@@ -496,7 +499,7 @@ impl RowSite<'_> {
         if [addr, width, value] == [0; 3] {
             return Some(DataRow::new(12, "ELAN_REG_END".to_string()));
         }
-        let in_mmcr = addr.wrapping_sub(crate::mmcr::MMCR_BASE) < 0x1000;
+        let in_mmcr = crate::mmcr::in_mmcr(addr);
         (in_mmcr && matches!(width, 1 | 2 | 4)).then(|| {
             let digits = 2 * width as usize;
             let text = format!(
@@ -1046,9 +1049,6 @@ impl RowSite<'_> {
             };
             return Some(DataRow::new(z, text));
         }
-        // The bytes of the STUB_FUNC macro: push ebp / mov ebp,esp /
-        // mov esp,ebp / pop ebp / ret.
-        const STUB_FUNC_BYTES: &[u8] = &[0x55, 0x89, 0xe5, 0x89, 0xec, 0x5d, 0xc3];
         if content[off..].starts_with(STUB_FUNC_BYTES) && self.fits_any(STUB_FUNC_BYTES.len()) {
             return Some(DataRow::new(STUB_FUNC_BYTES.len(), "STUB_FUNC".to_string()));
         }
@@ -1524,7 +1524,7 @@ fn f32_literal(bits: u32) -> String {
     if !v.is_finite() {
         return format!("0x{bits:08x}");
     }
-    let (short, exact) = (float_literal(v), float_literal(v as f64));
+    let (short, exact) = (float_literal(v), float_literal(f64::from(v)));
     if exact.len() <= short.len() {
         exact
     } else {
@@ -1540,7 +1540,7 @@ fn ext80_to_f64(exp_word: u32, mant_hi: u32, mant_lo: u32) -> f64 {
     // sign is at bit 31 of exp_word (Diab format: (sign<<31)|biased_exp)
     let sign = (exp_word >> 31) & 1;
     let biased_exp = (exp_word & 0x7fff) as i32;
-    let mantissa = ((mant_hi as u64) << 32) | (mant_lo as u64);
+    let mantissa = (u64::from(mant_hi) << 32) | u64::from(mant_lo);
     let frac = (mantissa as f64) * (2.0f64).powi(-63);
     let val = frac * (2.0f64).powi(biased_exp - 16383);
     if sign == 1 { -val } else { val }

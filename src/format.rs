@@ -238,7 +238,7 @@ pub fn format_instruction(
             // (e.g. 0x7168) while target is the full firmware VA (0x00107168).
             // If the full-VA replacement missed, retry with the low 16 bits.
             text = if replaced == text && insn.op0_kind() == OpKind::NearBranch16 {
-                replace_hex_imm(&text, insn.near_branch16() as u32, &name)
+                replace_hex_imm(&text, u32::from(insn.near_branch16()), &name)
             } else {
                 replaced
             };

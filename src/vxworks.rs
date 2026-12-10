@@ -17,15 +17,13 @@ use crate::firmware::{Firmware, read_dwords};
 /// VxWorks symbol type byte extracted from the embedded symbol table.
 /// 0x05 = TEXT (function), 0x07 = DATA (initialized variable/table),
 /// 0x09 = BSS (uninitialized variable); bit 0 marks a global symbol.
-pub type SymType = u8;
-pub const SYM_TYPE_TEXT: SymType = 0x05;
-pub const SYM_TYPE_DATA: SymType = 0x07;
-pub const SYM_TYPE_BSS: SymType = 0x09;
+pub const SYM_TYPE_TEXT: u8 = 0x05;
+pub const SYM_TYPE_DATA: u8 = 0x07;
+pub const SYM_TYPE_BSS: u8 = 0x09;
 
-#[derive(Debug, Clone)]
 pub struct Symbol {
     pub name: String,
-    pub sym_type: SymType,
+    pub sym_type: u8,
 }
 
 impl Symbol {
@@ -38,7 +36,6 @@ impl Symbol {
 /// A single raw symbol table entry, keyed by its content offset.
 /// Needed alongside `BTreeMap<u32, Symbol>` so alias entries (multiple
 /// entries with the same value-VA) all get their offsets recorded.
-#[derive(Debug, Clone)]
 pub struct SymtabEntry {
     pub name_ptr: u32,
     pub value: u32,
@@ -47,7 +44,6 @@ pub struct SymtabEntry {
 
 /// A Software Management Variable table entry (24-byte struct).
 /// Fields: name_ptr, getter, type_flags, validator, setter, initializer.
-#[derive(Debug, Clone)]
 pub struct SmvEntry {
     pub name_ptr: u32,
     pub getter: u32,

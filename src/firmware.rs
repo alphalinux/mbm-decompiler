@@ -8,13 +8,14 @@ use std::path::Path;
 
 use crate::x86::decode_insn_bits;
 
-/// VA of the first content byte of an MBM image. The loader maps file byte
-/// `f` to VA `f + 0x1070b8`, so the header occupies 0x1070b8..0x1070f8 and the
-/// content starts at 0x1070b8 + HEADER_SIZE.
-pub const MBM_BASE_VA: u32 = 0x1070f8;
-
 /// Firmware header is 0x40 bytes; executable content follows immediately.
-pub const HEADER_SIZE: usize = 0x40;
+const HEADER_SIZE: usize = 0x40;
+
+/// VA at which the MBM loader places file byte 0, the start of the header.
+const MBM_LOAD_VA: u32 = 0x1070b8;
+
+/// VA of the first content byte of an MBM image.
+pub const MBM_BASE_VA: u32 = MBM_LOAD_VA + HEADER_SIZE as u32;
 
 /// Offset within the firmware header where data_size (u32 LE) is stored.
 const HDR_DATA_SIZE_OFF: usize = 0x2c;

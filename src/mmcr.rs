@@ -11,9 +11,13 @@
 //! named: a byte access inside a wider register stays numeric.
 
 /// The MMCR base address.
-pub const MMCR_BASE: u32 = 0xfffe_f000;
+const MMCR_BASE: u32 = 0xfffe_f000;
 
-/// (offset, mnemonic), from Table 1-1 of the Register Set Manual.
+/// Bytes the MMCR occupies from MMCR_BASE.
+const MMCR_SIZE: u32 = 0x1000;
+
+/// (offset, mnemonic), sorted by offset, from Table 1-1 of the Register
+/// Set Manual.
 const MMCR_REGS: &[(u32, &str)] = &[
     (0x000, "REVID"),
     (0x002, "CPUCTL"),
@@ -199,8 +203,24 @@ pub fn mmcr_labels() -> impl Iterator<Item = (u32, String)> {
         .map(|&(off, name)| (MMCR_BASE + off, format!("MMCR_{name}")))
 }
 
+/// True if `va` is inside the MMCR.
+pub fn in_mmcr(va: u32) -> bool {
+    va.wrapping_sub(MMCR_BASE) < MMCR_SIZE
+}
+
 /// True if `va` is the address of an MMCR register.
 pub fn is_mmcr_reg(va: u32) -> bool {
     va.checked_sub(MMCR_BASE)
-        .is_some_and(|off| MMCR_REGS.iter().any(|&(o, _)| o == off))
+        .is_some_and(|off| MMCR_REGS.binary_search_by_key(&off, |&(o, _)| o).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MMCR_REGS, MMCR_SIZE};
+
+    #[test]
+    fn sorted_and_inside() {
+        assert!(MMCR_REGS.is_sorted_by(|a, b| a.0 < b.0));
+        assert!(MMCR_REGS.iter().all(|&(off, _)| off < MMCR_SIZE));
+    }
 }

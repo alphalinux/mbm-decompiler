@@ -21,7 +21,7 @@ fn split_prefixes(bytes: &[u8]) -> (&[u8], &[u8]) {
 /// Decode one instruction from `bytes` at virtual address `va` using the given bit-width.
 /// Returns an invalid instruction (insn.is_invalid() == true) on failure.
 pub fn decode_insn_bits(bytes: &[u8], va: u32, bits: u32) -> Instruction {
-    Decoder::with_ip(bits, bytes, va as u64, DecoderOptions::NONE).decode()
+    Decoder::with_ip(bits, bytes, u64::from(va), DecoderOptions::NONE).decode()
 }
 
 /// How `format_with_nasm` makes NASM keep an opcode form that it would
@@ -101,6 +101,12 @@ pub fn opcode_hint(bytes: &[u8]) -> Option<OpcodeHint> {
     None
 }
 
+/// outs, movs, cmps and lods (6e/6f, a4-a7, ac/ad): 0x67 on these changes
+/// SI/DI addressing size and is not a useless prefix. stos, scas, ins, jcxz
+/// and loop are not listed; they count as having no memory operand and fall
+/// back to raw bytes.
+const SRC_ADDR_OPS: &[u8] = &[0x6e, 0x6f, 0xa4, 0xa5, 0xa6, 0xa7, 0xac, 0xad];
+
 /// True when NASM would assemble the formatted text of `bytes` (32-bit
 /// code) to a shorter opcode, immediate or prefix form, even with the
 /// `opcode_hint` applied. None of these depend on the SIB or displacement
@@ -150,11 +156,6 @@ fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
     // Segment overrides need no case here: NasmFormatter emits them with
     // show_useless_prefixes=true.
     // Skip string instructions where 0x67 changes address size (meaningful there).
-    // Exclude outs, movs, cmps and lods (6e/6f, a4-a7, ac/ad): 0x67 on these
-    // changes SI/DI addressing size and is not a useless prefix. stos, scas,
-    // ins, jcxz and loop are not listed; they land here as having no memory
-    // operand and fall back to raw bytes.
-    const SRC_ADDR_OPS: &[u8] = &[0x6e, 0x6f, 0xa4, 0xa5, 0xa6, 0xa7, 0xac, 0xad];
     if !prefixes.contains(&0x67) || op.first().is_some_and(|b| SRC_ADDR_OPS.contains(b)) {
         return false;
     }
@@ -451,10 +452,10 @@ pub fn get_branch_target(insn: &Instruction) -> Option<u32> {
             // Reconstruct the full firmware VA by keeping the high 16 bits of
             // the instruction's IP (segment base) and replacing the low 16 bits.
             let seg_base = insn.ip() as u32 & 0xFFFF_0000;
-            Some(seg_base | insn.near_branch16() as u32)
+            Some(seg_base | u32::from(insn.near_branch16()))
         }
         // 32-bit mode with a 66h prefix: the CPU truncates EIP to 16 bits.
-        OpKind::NearBranch16 => Some(insn.near_branch16() as u32),
+        OpKind::NearBranch16 => Some(u32::from(insn.near_branch16())),
         OpKind::NearBranch32 => Some(insn.near_branch32()),
         _ => None,
     }
