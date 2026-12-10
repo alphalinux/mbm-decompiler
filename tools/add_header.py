@@ -13,6 +13,8 @@ the ROL32+add checksum.
 import struct
 import sys
 
+# HEADER_SIZE and HDR_DATA_SIZE_OFF mirror the APU header layout in
+# src/firmware.rs; keep them in sync.
 HEADER_SIZE = 0x40
 HDR_DATA_SIZE_OFF = 0x2C
 SECTOR_SIZE = 512
@@ -32,17 +34,14 @@ def compute_checksum(data):
 
 def main():
     if len(sys.argv) != 4:
-        print(f"Usage: {sys.argv[0]} <original.bin> <new_content.bin> <output.bin>")
-        sys.exit(1)
+        sys.exit(f"Usage: {sys.argv[0]} <original.bin> <new_content.bin> <output.bin>")
 
     orig_path, content_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
 
     with open(orig_path, "rb") as f:
-        orig = bytearray(f.read())
+        header = bytearray(f.read(HEADER_SIZE))
     with open(content_path, "rb") as f:
         content = f.read()
-
-    header = bytearray(orig[:HEADER_SIZE])
 
     # Update data_size in header.
     struct.pack_into("<I", header, HDR_DATA_SIZE_OFF, len(content))
