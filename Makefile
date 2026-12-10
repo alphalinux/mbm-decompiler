@@ -23,12 +23,12 @@ DECOMPILER  := target/release/mbm-decompiler
 all: check
 
 $(OUTPUT_DIR)/firmware.lst: $(OUTPUT_DIR)/firmware.nasm
-	nasm -f elf32 -l $@ -o $(@:.lst=.o) $< && rm -f $(@:.lst=.o)
+	$(MAKE) -C $(OUTPUT_DIR) firmware.lst
 
-$(DECOMPILER): $(wildcard src/*.rs) Cargo.toml Cargo.lock
+$(DECOMPILER): $(wildcard src/*.rs) src/prelude.nasm Cargo.toml Cargo.lock
 	$(CARGO) build --release
 
-$(OUTPUT_DIR)/firmware.nasm: $(FIRMWARE) $(DECOMPILER)
+$(OUTPUT_DIR)/firmware.nasm: $(FIRMWARE) $(DECOMPILER) $(wildcard annotations/*.json)
 	$(DECOMPILER) $(FIRMWARE) --base-va $(BASE_VA) --output $(OUTPUT_DIR)
 
 decompile: $(OUTPUT_DIR)/firmware.nasm
@@ -52,7 +52,6 @@ firmware.bin: $(OUTPUT_DIR)/firmware_content.bin
 
 clean:
 	$(MAKE) -C $(OUTPUT_DIR) clean
-	rm -f $(OUTPUT_DIR)/firmware.lst
 
 distclean: clean
 	$(CARGO) clean

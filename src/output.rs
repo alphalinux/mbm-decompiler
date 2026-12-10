@@ -198,8 +198,10 @@ firmware_content.bin: firmware.o firmware.lds
 	$(OBJCOPY) -O binary --only-section=.text firmware.elf $@
 	@echo "Content: $$(stat -c%s $@) bytes"
 
-firmware.o: firmware.nasm
-	$(NASM) -f elf32 -o $@ $<
+# The listing is for tools/check_classification.py. The grouped target
+# (`&:`) needs GNU make 4.3 or later.
+firmware.o firmware.lst &: firmware.nasm
+	$(NASM) -f elf32 -l firmware.lst -o firmware.o $<
 
 firmware.bin: firmware_content.bin
 	$(PYTHON) {tools_path} $(FIRMWARE_ORIG) firmware_content.bin $@
@@ -214,7 +216,7 @@ check: firmware.bin
 	fi
 
 clean:
-	rm -f firmware.o firmware.elf firmware_content.bin firmware.bin
+	rm -f firmware.o firmware.lst firmware.elf firmware_content.bin firmware.bin
 
 .PHONY: check clean
 "#
