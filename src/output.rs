@@ -5,7 +5,7 @@ use iced_x86::Instruction;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
@@ -169,13 +169,34 @@ SECTIONS {{
     std::fs::write(path, lds).with_context(|| format!("Writing {}", path.display()))
 }
 
+/// `target` as seen from the directory `base`. Falls back to `target` as
+/// given when either path does not resolve, as add_header.py does not once
+/// the source tree moves, and to the absolute path when the two share
+/// nothing but the root.
+fn path_from(base: &Path, target: &Path) -> PathBuf {
+    let (Ok(base), Ok(abs)) = (base.canonicalize(), target.canonicalize()) else {
+        return target.to_path_buf();
+    };
+    let common = base
+        .components()
+        .zip(abs.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common <= 1 {
+        return abs;
+    }
+    let ups = base.components().count() - common;
+    let mut rel: PathBuf = std::iter::repeat_n(Component::ParentDir, ups).collect();
+    rel.extend(abs.components().skip(common));
+    rel
+}
+
 fn write_makefile(path: &Path, firmware: &Path) -> Result<()> {
-    // The decompiler runs from the project root, where `tools/` lives. Use
-    // absolute paths so the Makefile works wherever the output directory is.
-    let cwd = std::env::current_dir().context("Reading current directory")?;
-    let tools_path = cwd.join("tools/add_header.py");
+    let out_dir = path.parent().context("Makefile path has no directory")?;
+    let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/add_header.py");
+    let tools_path = path_from(out_dir, &tools);
     let tools_path = tools_path.display();
-    let firmware_path = cwd.join(firmware);
+    let firmware_path = path_from(out_dir, firmware);
     let firmware_path = firmware_path.display();
 
     let mk = format!(

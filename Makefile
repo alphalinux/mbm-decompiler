@@ -12,8 +12,8 @@
 
 FIRMWARE    ?= ../GS1280/mbm_v2_7_7.bin
 OUTPUT_DIR  ?= output
-# Same as firmware::MBM_BASE_VA, the decompiler's --base-va default.
-BASE_VA     ?= 0x1070f8
+# Empty uses the decompiler's default, firmware::MBM_BASE_VA.
+BASE_VA     ?=
 CARGO       := cargo
 PYTHON      := python3
 DECOMPILER  := target/release/mbm-decompiler
@@ -29,7 +29,7 @@ $(DECOMPILER): $(wildcard src/*.rs) src/prelude.nasm Cargo.toml Cargo.lock
 	$(CARGO) build --release
 
 $(OUTPUT_DIR)/firmware.nasm: $(FIRMWARE) $(DECOMPILER) $(wildcard annotations/*.json)
-	$(DECOMPILER) $(FIRMWARE) --base-va $(BASE_VA) --output $(OUTPUT_DIR)
+	$(DECOMPILER) $(FIRMWARE) $(if $(BASE_VA),--base-va $(BASE_VA)) --output $(OUTPUT_DIR)
 
 decompile: $(OUTPUT_DIR)/firmware.nasm
 
@@ -51,7 +51,7 @@ firmware.bin: $(OUTPUT_DIR)/firmware_content.bin
 	$(MAKE) -C $(OUTPUT_DIR) firmware.bin FIRMWARE_ORIG=$(abspath $(FIRMWARE))
 
 clean:
-	$(MAKE) -C $(OUTPUT_DIR) clean
+	$(if $(wildcard $(OUTPUT_DIR)/Makefile),$(MAKE) -C $(OUTPUT_DIR) clean)
 
 distclean: clean
 	$(CARGO) clean
