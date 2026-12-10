@@ -15,7 +15,6 @@ use crate::firmware::{Firmware, cstring_len, is_str_byte, read_dwords, read_u32_
 use crate::vxworks::SymbolTable;
 use crate::x86::{
     get_branch_target, immediates, is_block_terminator, is_branch, is_conditional_branch,
-    is_loope_or_loopne,
 };
 
 /// True if the 32-bit `insn` at `off` never appears in compiled C code, so
@@ -583,8 +582,10 @@ pub fn discover_uncovered_code(
             // and outside already-known code almost always means a data byte
             // (0xe0/0xe1) was misread as an instruction. Real backward
             // loops branch back into the run we already scanned [off, cur);
-            // real forward loops land in already-classified code.
-            if is_loope_or_loopne(&insn) {
+            // real forward loops land in already-classified code. The
+            // compiler never emits these two; `loop` (0xe2) is left out
+            // because real unreachable code uses it.
+            if matches!(insn.mnemonic(), Mnemonic::Loope | Mnemonic::Loopne) {
                 let target_in_run_or_code = get_branch_target(&insn)
                     .and_then(|t| fw.va_to_offset(t))
                     .is_some_and(|t_off| {

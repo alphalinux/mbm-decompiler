@@ -133,7 +133,7 @@ fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
     }
 
     // ModRM fields of the two register-operand forms below.
-    let (op_mod, op_reg) = op.get(1).map_or((0, 0), |&m| (m >> 6, (m >> 3) & 7));
+    let (op_mod, op_reg, _) = op.get(1).map_or((0, 0, 0), |&m| fields(m));
 
     // INC/DEC/PUSH r32 via `ff /0` / `ff /1` / `ff /6` (2-byte ModRM form)
     // where the operand is a register (mod=11). NASM in BITS 32 uses the 1-byte
@@ -168,17 +168,22 @@ fn is_accumulator(modrm: u8) -> bool {
     modrm & 0xc7 == 0xc0
 }
 
+/// The 2-3-3 bit fields of a ModRM (mod, reg, rm) or SIB (scale, index,
+/// base) byte.
+fn fields(b: u8) -> (u8, u8, u8) {
+    (b >> 6, (b >> 3) & 7, b & 7)
+}
+
 /// Length of the ModRM byte at the start of `bytes` together with the SIB
 /// byte and displacement it implies.
 fn modrm_len(bytes: &[u8]) -> usize {
-    let modrm = bytes[0];
-    let (mod_, rm) = (modrm >> 6, modrm & 7);
+    let (mod_, _, rm) = fields(bytes[0]);
     let has_sib = mod_ != 3 && rm == 4;
     let disp_len = match (mod_, rm) {
         (1, _) => 1,
         (2, _) | (0, 5) => 4,
         // SIB base=5 with mod=0 adds a disp32.
-        (0, _) if has_sib && bytes.get(1).is_some_and(|sib| sib & 7 == 5) => 4,
+        (0, _) if has_sib && bytes.get(1).is_some_and(|&sib| fields(sib).2 == 5) => 4,
         _ => 0,
     };
     1 + usize::from(has_sib) + disp_len
@@ -214,7 +219,7 @@ fn nasm_shortens_address(bytes: &[u8], insn: &Instruction) -> bool {
     if base != Register::None
         && base != Register::ESP
         && index == Register::None
-        && sib_byte(bytes).is_some_and(|sib| (sib >> 3) & 7 == 4)
+        && sib_byte(bytes).is_some_and(|sib| fields(sib).1 == 4)
     {
         return true;
     }
@@ -275,10 +280,18 @@ fn sib_byte(bytes: &[u8]) -> Option<u8> {
     }
     let modrm_off = 1 + usize::from(op.first() == Some(&0x0f));
     let modrm = *op.get(modrm_off)?;
-    if modrm >> 6 == 3 || modrm & 7 != 4 {
+    let (mod_, _, rm) = fields(modrm);
+    if mod_ == 3 || rm != 4 {
         return None;
     }
     op.get(modrm_off + 1).copied()
+}
+
+/// The iced encoding of `insn` at its own IP and bitness.
+fn iced_encode(insn: &Instruction) -> Option<Vec<u8>> {
+    let mut encoder = Encoder::new(insn_bits(insn));
+    encoder.encode(insn, insn.ip()).ok()?;
+    Some(encoder.take_buffer())
 }
 
 /// Returns true when the iced encoder, run at the instruction's own IP,
@@ -287,13 +300,10 @@ fn sib_byte(bytes: &[u8]) -> Option<u8> {
 ///
 /// Branch and call displacements match only when encoded at the original IP.
 pub fn nasm_re_encodes_identically(insn: &Instruction, bytes: &[u8]) -> bool {
-    let ip = insn.ip();
     if insn_bits(insn) == 16 {
-        let mut encoder = Encoder::new(16);
-        if encoder.encode(insn, ip).is_err() {
+        let Some(encoded) = iced_encode(insn) else {
             return false;
-        }
-        let encoded = encoder.take_buffer();
+        };
         if encoded == bytes {
             return true;
         }
@@ -314,11 +324,9 @@ pub fn nasm_re_encodes_identically(insn: &Instruction, bytes: &[u8]) -> bool {
     if nasm_shortens_opcode(bytes) || nasm_shortens_address(bytes, insn) {
         return false;
     }
-    let mut enc = Encoder::new(32);
-    if enc.encode(insn, ip).is_err() {
+    let Some(encoded) = iced_encode(insn) else {
         return false;
-    }
-    let encoded = enc.take_buffer();
+    };
 
     // MOV AL/EAX, moffs and MOV moffs, AL/EAX (a0/a1/a2/a3, and 66-prefixed
     // a1/a3 for the AX/moffs16 variants). These are already in NASM's compact
@@ -331,19 +339,23 @@ pub fn nasm_re_encodes_identically(insn: &Instruction, bytes: &[u8]) -> bool {
     // Opcode forms that iced round-trips but NASM never assembles. NASM
     // picks the same form with or without a 66h prefix.
     let op = bytes.strip_prefix(&[0x66]).unwrap_or(bytes);
-    let reg = |modrm: u8| (modrm >> 3) & 7;
-    let mod11 = |modrm: u8| modrm >> 6 == 3;
-    match op {
-        // MOV and the ALU ops (add/or/adc/sbb/and/sub/xor/cmp) in the
-        // r, r/m direction (8a/8b, 02/03 + 8n) with two register operands:
-        // NASM assembles the r/m, r form (88/89, 00/01 + 8n).
-        [0x8a | 0x8b, modrm, ..] if mod11(*modrm) => return false,
-        [opc, modrm, ..] if opc & 0xc6 == 0x02 && mod11(*modrm) => return false,
-        // TEST r/m, imm with the alias reg=1 in ModRM: NASM uses /0.
-        [0xf6 | 0xf7, modrm, ..] if reg(*modrm) == 1 => return false,
-        // SAL as /6 in the shift group: NASM assembles shl/sal as /4.
-        [0xc0 | 0xc1 | 0xd0..=0xd3, modrm, ..] if reg(*modrm) == 6 => return false,
-        _ => {}
+    if let [opc, modrm, ..] = *op {
+        let (mod_, reg, _) = fields(modrm);
+        let aliased = match opc {
+            // MOV and the ALU ops (add/or/adc/sbb/and/sub/xor/cmp) in the
+            // r, r/m direction (8a/8b, 02/03 + 8n) with two register
+            // operands: NASM assembles the r/m, r form (88/89, 00/01 + 8n).
+            0x8a | 0x8b => mod_ == 3,
+            _ if opc & 0xc6 == 0x02 => mod_ == 3,
+            // TEST r/m, imm with the alias reg=1 in ModRM: NASM uses /0.
+            0xf6 | 0xf7 => reg == 1,
+            // SAL as /6 in the shift group: NASM assembles shl/sal as /4.
+            0xc0 | 0xc1 | 0xd0..=0xd3 => reg == 6,
+            _ => false,
+        };
+        if aliased {
+            return false;
+        }
     }
     match bytes {
         // 0x82 is an undocumented alias for 0x80; NASM assembles 0x80.
@@ -360,7 +372,7 @@ pub fn nasm_re_encodes_identically(insn: &Instruction, bytes: &[u8]) -> bool {
 
     // SIB with index=4 (no index) but non-zero scale field: NASM always
     // encodes scale=0 when index=4. iced preserves the original scale.
-    if has_mem && sib_byte(bytes).is_some_and(|sib| (sib >> 3) & 7 == 4 && sib >> 6 != 0) {
+    if has_mem && sib_byte(bytes).is_some_and(|sib| matches!(fields(sib), (1.., 4, _))) {
         return false;
     }
 
@@ -410,17 +422,6 @@ pub fn is_conditional_branch(insn: &Instruction) -> bool {
             | Mnemonic::Loope
             | Mnemonic::Loopne
     )
-}
-
-/// Returns true if this is a loope/loopne instruction.
-///
-/// loope (0xe1) and loopne (0xe0) are not used in compiler-generated code
-/// for this firmware. Data bytes with those values (e.g. in index tables or
-/// string data) decode as loop variants and cause `discover_uncovered_code` to
-/// misclassify data runs as code. `loop` (0xe2) is not matched: real
-/// unreachable code uses it, and matching it breaks byte-exact reassembly.
-pub fn is_loope_or_loopne(insn: &Instruction) -> bool {
-    matches!(insn.mnemonic(), Mnemonic::Loope | Mnemonic::Loopne)
 }
 
 /// Returns true if this instruction is any form of call.
