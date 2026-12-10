@@ -224,46 +224,6 @@ clean:
 
 // Assembly
 
-/// Emit `slice` as `db`/`dd` directives, substituting any known firmware VA
-/// appearing as a 4-byte little-endian value in the instruction bytes with a
-/// `dd symbol` reference. Used for instructions that NASM would not
-/// re-encode to the original firmware bytes, and for branches to targets
-/// that have no label.
-fn emit_raw_with_syms(
-    slice: &[u8],
-    insn: &Instruction,
-    sym: &SymbolMap,
-    comment: &str,
-    out: &mut String,
-) {
-    let mem_va = find_absolute_mem_ref(insn, |v| sym.is_known_va(v));
-    let imm_va = find_va_immediate(insn, |v| sym.is_known_va(v));
-    let addr_va = mem_va.or(imm_va);
-
-    let field = addr_va.and_then(|va| {
-        let pos = slice.windows(4).position(|w| w == va.to_le_bytes())?;
-        Some((va, pos))
-    });
-
-    // The comment goes on the first line.
-    let mut comment = Some(format!("  ; {comment}"));
-    let mut line = |text: String| {
-        writeln!(out, "\t{text}{}", comment.take().unwrap_or_default()).unwrap();
-    };
-    match field {
-        Some((va, pos)) => {
-            if pos > 0 {
-                line(db_line(&slice[..pos]));
-            }
-            line(format!("dd\t{}", sym.name_or_hex(va)));
-            if pos + 4 < slice.len() {
-                line(db_line(&slice[pos + 4..]));
-            }
-        }
-        None => line(db_line(slice)),
-    }
-}
-
 /// Length of the run of `content[off]` bytes starting at `off`, stopping
 /// before an offset that starts an instruction, carries a label or an
 /// annotation comment, starts a VXSYM entry, or satisfies `stop`.
@@ -311,21 +271,6 @@ fn padded_name(field: &[u8], name_byte: impl Fn(u8) -> bool) -> Option<&[u8]> {
 /// True for printable ASCII, space included.
 fn is_printable(b: u8) -> bool {
     matches!(b, 0x20..=0x7e)
-}
-
-/// Emit `name equ va` for each symbol under a `; heading` comment, names
-/// padded to one column. Emits nothing when `syms` is empty.
-fn emit_equ_block(out: &mut String, heading: &str, syms: &[(u32, &str)]) {
-    if syms.is_empty() {
-        return;
-    }
-    let names: Vec<String> = syms.iter().map(|&(_, n)| sanitize_sym(n)).collect();
-    let col = names.iter().map(String::len).max().unwrap_or(0) + 1;
-    writeln!(out, "; {heading}").unwrap();
-    for ((va, _), name) in syms.iter().zip(&names) {
-        writeln!(out, "{name:<col$}equ {va:#010x}").unwrap();
-    }
-    writeln!(out).unwrap();
 }
 
 /// A fixed-width data row: the macro line and the bytes it covers.
@@ -398,10 +343,7 @@ impl RowSite<'_> {
     /// `n` bytes fit at `off` with no label inside them.
     fn fits_any(&self, n: usize) -> bool {
         self.off + n <= self.ctx.fw.content.len()
-            && self
-                .sym_map
-                .first_label_inside(self.ctx.fw.offset_to_va(self.off), n)
-                .is_none()
+            && self.sym_map.first_label_inside(self.va, n).is_none()
     }
 
     /// A dword-aligned row of `n` bytes fits at `off` with no label inside.
@@ -409,14 +351,12 @@ impl RowSite<'_> {
         self.off.is_multiple_of(4) && self.fits_any(n)
     }
 
-    /// `fits`, but allowing auto labels inside, which emit_row defines
+    /// `fits`, but allowing auto labels inside, which Emitter::row defines
     /// with equs.
     fn fits_named(&self, n: usize) -> bool {
         self.off.is_multiple_of(4)
             && self.off + n <= self.ctx.fw.content.len()
-            && !self
-                .sym_map
-                .has_named_label_inside(self.ctx.fw.offset_to_va(self.off), n)
+            && !self.sym_map.has_named_label_inside(self.va, n)
     }
 
     /// The `N` dwords at `off`, if they fit as a row by `fits_named`.
@@ -1212,13 +1152,8 @@ impl RowSite<'_> {
                 || ctx.symtab.entries.contains_key(&next_off)
                 || (next_off.is_multiple_of(4)
                     && next_off + 4 <= len
-                    && sym_map
-                        .first_label_inside(ctx.fw.offset_to_va(next_off), 4)
-                        .is_none())
-                || (nl > 0
-                    && sym_map
-                        .first_label_inside(ctx.fw.offset_to_va(next_off), nl)
-                        .is_none())
+                    && sym_map.first_label_inside(next_va, 4).is_none())
+                || (nl > 0 && sym_map.first_label_inside(next_va, nl).is_none())
         };
         let n = 1
             + (off + 1..len.min(off + 8))
@@ -1243,16 +1178,19 @@ enum Row {
 type Labels<'a> = Vec<(u32, &'a str)>;
 
 pub fn build_asm_string(ctx: &OutputContext) -> String {
-    let mut out = String::with_capacity(64 * 1024 * 1024);
-
     let sym_map = ctx.symbol_map();
+    let mut em = Emitter {
+        out: String::new(),
+        ctx,
+        sym_map: &sym_map,
+    };
 
     let callers = collect_callers(ctx);
 
-    out.push_str(PRELUDE);
-    emit_equates(&mut out, ctx);
-    writeln!(out, "section .text align=1").unwrap();
-    writeln!(out).unwrap();
+    em.out.push_str(PRELUDE);
+    em.equates();
+    writeln!(em.out, "section .text align=1").unwrap();
+    writeln!(em.out).unwrap();
 
     let (fpu_f64, fpu_f32) = collect_fpu_float_targets(ctx);
     let tables = DataTables {
@@ -1275,25 +1213,26 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
     while off < len {
         let va = ctx.fw.offset_to_va(off);
 
-        if let Some(sym) = ctx.symtab.symbols.get(&va) {
+        let sym = ctx.symtab.symbols.get(&va);
+        if let Some(sym) = sym {
             current_sym = EnclosingSym::new(ctx, va, &sym.name);
-            emit_symbol_header(&mut out, ctx, va, &sym.name, callers.get(&va));
+            em.symbol_header(va, &sym.name, callers.get(&va).map(Vec::as_slice));
         }
-        emit_label(&mut out, ctx, &sym_map, va);
+        em.label(va);
 
         if let Some(&insn) = ctx.code.insns.get(&off) {
             last_was_code = true;
             last_row = Row::Other;
             let bits = insn_bits(&insn);
             if bits != current_bits {
-                writeln!(out, "\nBITS {bits}").unwrap();
+                writeln!(em.out, "\nBITS {bits}").unwrap();
                 current_bits = bits;
             }
-            off += emit_insn(&mut out, ctx, &sym_map, off, &insn);
+            off += em.insn(off, &insn);
             continue;
         }
-        if last_was_code && !ctx.symtab.symbols.contains_key(&va) {
-            writeln!(out, "; data").unwrap();
+        if last_was_code && sym.is_none() {
+            writeln!(em.out, "; data").unwrap();
         }
         last_was_code = false;
 
@@ -1307,79 +1246,12 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
             prev_row: last_row,
         }
         .row();
-        emit_row(&mut out, &sym_map, va, &row);
+        em.row(va, &row);
         last_row = row.kind;
         off += row.len;
     }
 
-    out
-}
-
-/// The `equ` blocks for the names of addresses outside the image.
-fn emit_equates(out: &mut String, ctx: &OutputContext) {
-    // BSS symbols live in RAM (outside firmware image); define as absolute equates
-    // so VXSYM entries and data dd references can use their names.
-    let bss_syms: Vec<(u32, &str)> = (ctx.symtab.symbols.iter())
-        .filter(|(_, s)| s.sym_type == SYM_TYPE_BSS)
-        .map(|(&va, s)| (va, s.name.as_str()))
-        .collect();
-    emit_equ_block(
-        out,
-        "BSS symbols (RAM addresses, outside firmware image)",
-        &bss_syms,
-    );
-
-    // Annotation labels outside the firmware VA range (e.g. BSS/RAM variables)
-    // are substituted into code but need an `equ` definition to be resolved.
-    let (mut mmcr_labels, ext_labels): (Labels, Labels) = (ctx.annotations.labels.iter())
-        .filter(|&(&va, _)| !ctx.fw.contains_va(va))
-        .map(|(&va, name)| (va, name.as_str()))
-        .partition(|&(va, _)| crate::mmcr::is_mmcr_reg(va));
-    mmcr_labels.sort_unstable();
-    emit_equ_block(
-        out,
-        "AMD Elan SC520 MMCR registers (Register Set Manual, Table 1-1)",
-        &mmcr_labels,
-    );
-    // A labels.json name replaces the placeholder, so only a placeholder is
-    // still an unnamed variable.
-    let (mut ram_vars, mut ext_labels): (Labels, Labels) = ext_labels
-        .into_iter()
-        .partition(|&(va, name)| name == crate::labels::ram_var_name(va));
-    ext_labels.sort_unstable();
-    emit_equ_block(
-        out,
-        "Annotation labels outside firmware image (RAM addresses)",
-        &ext_labels,
-    );
-    ram_vars.sort_unstable();
-    emit_equ_block(
-        out,
-        "Unnamed static RAM variables (name them in labels.json)",
-        &ram_vars,
-    );
-}
-
-/// The comment lines that open symbol `raw_name` at `va`: its name and
-/// description, and who calls it.
-fn emit_symbol_header(
-    out: &mut String,
-    ctx: &OutputContext,
-    va: u32,
-    raw_name: &str,
-    callers: Option<&Vec<u32>>,
-) {
-    let name = ctx.sym_name(va, raw_name);
-    writeln!(out).unwrap();
-    let desc = (ctx.annotations.functions.get(&va)).and_then(|f| f.description.as_deref());
-    if let Some(desc) = desc {
-        writeln!(out, "; {name}: {desc}").unwrap();
-    } else {
-        writeln!(out, "; {name} [{va:#010x}]").unwrap();
-    }
-    if let Some(sites) = callers {
-        emit_xref(out, ctx, sites);
-    }
+    em.out
 }
 
 /// True if the symbol at `va` holds a row of four 0xffffffff dwords at a dword offset
@@ -1398,30 +1270,6 @@ fn has_vc_sentinel(ctx: &OutputContext, va: u32) -> bool {
         .any(|o| content[o..o + 16] == [0xff; 16])
 }
 
-/// Emit the xref comment of a label: its call `sites`, up to 6
-/// and then "+N more", each as the enclosing function and an offset when
-/// there is one.
-fn emit_xref(out: &mut String, ctx: &OutputContext, sites: &[u32]) {
-    const MAX_SHOWN: usize = 6;
-    let shown: Vec<String> = sites
-        .iter()
-        .take(MAX_SHOWN)
-        .map(|&cva| match ctx.symtab.symbols.range(..=cva).next_back() {
-            Some((&fva, s)) => {
-                let fname = ctx.sym_name(fva, &s.name);
-                format!("{fname}+{:#x}", cva - fva)
-            }
-            None => format!("{cva:#010x}"),
-        })
-        .collect();
-    let tail = if sites.len() > MAX_SHOWN {
-        format!(" (+{} more)", sites.len() - MAX_SHOWN)
-    } else {
-        String::new()
-    };
-    writeln!(out, "; xref: {}{}", shown.join(", "), tail).unwrap();
-}
-
 /// True if the dword at `off` can be emitted as one `dd`: 4-byte aligned, 4
 /// bytes available, and no symbol/label boundary inside. A pointer-valued
 /// dword qualifies even if a byte is 0x90/0x8d. Other dwords are
@@ -1432,55 +1280,287 @@ fn emit_xref(out: &mut String, ctx: &OutputContext, sites: &[u32]) {
 fn dword_fits_dd(off: usize, ctx: &OutputContext, sym_map: &SymbolMap) -> bool {
     let content = &ctx.fw.content;
     let len = content.len();
-    if !off.is_multiple_of(4)
-        || off + 4 > len
-        || sym_map
-            .first_label_inside(ctx.fw.offset_to_va(off), 4)
-            .is_some()
-    {
+    let va = ctx.fw.offset_to_va(off);
+    if !off.is_multiple_of(4) || off + 4 > len || sym_map.first_label_inside(va, 4).is_some() {
         return false;
     }
     ctx.fw.is_aligned_va_dword(off)
         || !(1usize..4).any(|k| {
             let nl = padding_nop_len(&content[off + k..]);
-            nl > 0
-                && k + nl >= 4
-                && sym_map
-                    .first_label_inside(ctx.fw.offset_to_va(off + k), nl)
-                    .is_none()
+            nl > 0 && k + nl >= 4 && sym_map.first_label_inside(va + k as u32, nl).is_none()
         })
 }
 
-/// Emit a data row at `va`, after defining each auto label inside it
-/// relative to `$`, the row start.
-fn emit_row(out: &mut String, sym_map: &SymbolMap, va: u32, row: &DataRow) {
-    for k in 1..row.len as u32 {
-        let inner_va = va + k;
-        if sym_map.auto_labels.contains(&inner_va) {
-            writeln!(out, "{} equ $ + {k}", label_for_va(inner_va)).unwrap();
-        }
-    }
-    writeln!(out, "\t{}", row.text).unwrap();
+/// Writes the listing for one context and symbol map.
+struct Emitter<'a> {
+    out: String,
+    ctx: &'a OutputContext<'a>,
+    sym_map: &'a SymbolMap<'a>,
 }
 
-/// Emit the label defined at `va`, if any, and its annotation comment. A
-/// VxWorks symbol is declared `global`; any other name comes from
-/// `name_for` and is marked `; dead` when it is in `dead_entries`.
-fn emit_label(out: &mut String, ctx: &OutputContext, sym_map: &SymbolMap, va: u32) {
-    if let Some(sym) = ctx.symtab.symbols.get(&va) {
-        let name = ctx.sym_name(va, &sym.name);
-        writeln!(out, "global\t{name}").unwrap();
-        writeln!(out, "{name}:").unwrap();
-    } else if let Some(name) = sym_map.name_for(va) {
-        let dead = if ctx.dead_entries.contains(&va) {
-            "  ; dead"
-        } else {
-            ""
-        };
-        writeln!(out, "{name}:{dead}").unwrap();
+impl Emitter<'_> {
+    /// The `equ` blocks for the names of addresses outside the image.
+    fn equates(&mut self) {
+        let ctx = self.ctx;
+        // BSS symbols live in RAM (outside firmware image); define as absolute equates
+        // so VXSYM entries and data dd references can use their names.
+        let bss_syms: Vec<(u32, &str)> = (ctx.symtab.symbols.iter())
+            .filter(|(_, s)| s.sym_type == SYM_TYPE_BSS)
+            .map(|(&va, s)| (va, s.name.as_str()))
+            .collect();
+        self.equ_block(
+            "BSS symbols (RAM addresses, outside firmware image)",
+            &bss_syms,
+        );
+
+        // Annotation labels outside the firmware VA range (e.g. BSS/RAM variables)
+        // are substituted into code but need an `equ` definition to be resolved.
+        let mut ext_labels: Labels = (ctx.annotations.labels.iter())
+            .filter(|&(&va, _)| !ctx.fw.contains_va(va))
+            .map(|(&va, name)| (va, name.as_str()))
+            .collect();
+        ext_labels.sort_unstable();
+        let (mmcr_labels, ext_labels): (Labels, Labels) = ext_labels
+            .into_iter()
+            .partition(|&(va, _)| crate::mmcr::is_mmcr_reg(va));
+        self.equ_block(
+            "AMD Elan SC520 MMCR registers (Register Set Manual, Table 1-1)",
+            &mmcr_labels,
+        );
+        // A labels.json name replaces the placeholder, so only a placeholder is
+        // still an unnamed variable.
+        let (ram_vars, ext_labels): (Labels, Labels) = ext_labels
+            .into_iter()
+            .partition(|&(va, name)| name == crate::labels::ram_var_name(va));
+        self.equ_block(
+            "Annotation labels outside firmware image (RAM addresses)",
+            &ext_labels,
+        );
+        self.equ_block(
+            "Unnamed static RAM variables (name them in labels.json)",
+            &ram_vars,
+        );
     }
-    if let Some(cmt) = ctx.annotations.comment(va) {
-        writeln!(out, "\t; {cmt}").unwrap();
+
+    /// Emit `name equ va` for each symbol under a `; heading` comment, names
+    /// padded to one column. Emits nothing when `syms` is empty.
+    fn equ_block(&mut self, heading: &str, syms: &[(u32, &str)]) {
+        if syms.is_empty() {
+            return;
+        }
+        let names: Vec<String> = syms.iter().map(|&(_, n)| sanitize_sym(n)).collect();
+        let col = names.iter().map(String::len).max().unwrap_or(0) + 1;
+        writeln!(self.out, "; {heading}").unwrap();
+        for ((va, _), name) in syms.iter().zip(&names) {
+            writeln!(self.out, "{name:<col$}equ {va:#010x}").unwrap();
+        }
+        writeln!(self.out).unwrap();
+    }
+
+    /// The comment lines that open symbol `raw_name` at `va`: its name and
+    /// description, and who calls it.
+    fn symbol_header(&mut self, va: u32, raw_name: &str, callers: Option<&[u32]>) {
+        let ctx = self.ctx;
+        let name = ctx.sym_name(va, raw_name);
+        writeln!(self.out).unwrap();
+        let desc = (ctx.annotations.functions.get(&va)).and_then(|f| f.description.as_deref());
+        if let Some(desc) = desc {
+            writeln!(self.out, "; {name}: {desc}").unwrap();
+        } else {
+            writeln!(self.out, "; {name} [{va:#010x}]").unwrap();
+        }
+        if let Some(sites) = callers {
+            self.xref(sites);
+        }
+    }
+
+    /// Emit the xref comment of a label: its call `sites`, up to 6
+    /// and then "+N more", each as the enclosing function and an offset when
+    /// there is one.
+    fn xref(&mut self, sites: &[u32]) {
+        let ctx = self.ctx;
+        const MAX_SHOWN: usize = 6;
+        let shown: Vec<String> = sites
+            .iter()
+            .take(MAX_SHOWN)
+            .map(|&cva| match ctx.symtab.symbols.range(..=cva).next_back() {
+                Some((&fva, s)) => {
+                    let fname = ctx.sym_name(fva, &s.name);
+                    format!("{fname}+{:#x}", cva - fva)
+                }
+                None => format!("{cva:#010x}"),
+            })
+            .collect();
+        let tail = if sites.len() > MAX_SHOWN {
+            format!(" (+{} more)", sites.len() - MAX_SHOWN)
+        } else {
+            String::new()
+        };
+        writeln!(self.out, "; xref: {}{}", shown.join(", "), tail).unwrap();
+    }
+
+    /// Emit the label defined at `va`, if any, and its annotation comment. A
+    /// VxWorks symbol is declared `global`; any other name comes from
+    /// `name_for` and is marked `; dead` when it is in `dead_entries`.
+    fn label(&mut self, va: u32) {
+        let (ctx, sym_map) = (self.ctx, self.sym_map);
+        if let Some(sym) = ctx.symtab.symbols.get(&va) {
+            let name = ctx.sym_name(va, &sym.name);
+            writeln!(self.out, "global\t{name}").unwrap();
+            writeln!(self.out, "{name}:").unwrap();
+        } else if let Some(name) = sym_map.name_for(va) {
+            let dead = if ctx.dead_entries.contains(&va) {
+                "  ; dead"
+            } else {
+                ""
+            };
+            writeln!(self.out, "{name}:{dead}").unwrap();
+        }
+        if let Some(cmt) = ctx.annotations.comment(va) {
+            writeln!(self.out, "\t; {cmt}").unwrap();
+        }
+    }
+
+    /// Emit a data row at `va`, after defining each auto label inside it
+    /// relative to `$`, the row start.
+    fn row(&mut self, va: u32, row: &DataRow) {
+        for k in 1..row.len as u32 {
+            let inner_va = va + k;
+            if self.sym_map.auto_labels.contains(&inner_va) {
+                writeln!(self.out, "{} equ $ + {k}", label_for_va(inner_va)).unwrap();
+            }
+        }
+        writeln!(self.out, "\t{}", row.text).unwrap();
+    }
+
+    /// Emit the instruction `insn` at content offset `off`, whose label is
+    /// already out, and return the bytes it covered: the instruction, or a
+    /// whole jmp-over-NOP. An instruction with a label inside it is written
+    /// as db bytes with the labels between them.
+    fn insn(&mut self, off: usize, insn: &Instruction) -> usize {
+        let (ctx, sym_map) = (self.ctx, self.sym_map);
+        let content = &ctx.fw.content;
+        let insns = &ctx.code.insns;
+        let va = ctx.fw.offset_to_va(off);
+        let insn_len = insn.len();
+        if sym_map.first_label_inside(va, insn_len).is_some() {
+            self.split_insn(off, insn_len);
+            return insn_len;
+        }
+        let slice = &content[off..off + insn_len];
+        if lea_nop_len(slice) == Some(insn_len) {
+            writeln!(self.out, "\tNOP{insn_len}").unwrap();
+            return insn_len;
+        }
+        // NOP_JMP: `jmp short +N` where all N bytes after the jump
+        // are 0x90 NOPs that gap-filling made code.
+        // Dead labels (from discover_uncovered_code with no inbound ref)
+        // inside the span are allowed; they are absorbed by the macro.
+        if let Some(total) = nop_jmp_len(&content[off..]) {
+            let has_live_label_inside = (1..total).any(|k| {
+                let va = va + k as u32;
+                sym_map.is_known_va(va) && !ctx.dead_entries.contains(&va)
+            });
+            if !has_live_label_inside && (off + 2..off + total).all(|o| insns.contains_key(&o)) {
+                writeln!(self.out, "\tNOP_JMP {}", total - 2).unwrap();
+                return total;
+            }
+        }
+        let bits = insn_bits(insn);
+        let formatted = format_instruction(insn, sym_map, slice, bits, ctx.loose_encoding);
+        let hex: Vec<String> = slice.iter().map(|b| format!("{b:02x}")).collect();
+        let mut raw_hex = hex.join(" ");
+        // Name a known EV7 CSR offset immediate after the bytes,
+        // where tools/check_classification.py stops reading hex.
+        // Likewise a standard PC I/O port.
+        let next = insns.get(&(off + insn_len));
+        let name = crate::csr::csr_immediate_name(insn)
+            .map(str::to_string)
+            .or_else(|| crate::ioport::io_port_name(insn, next, sym_map));
+        if let Some(name) = name {
+            write!(raw_hex, "  {name}").unwrap();
+        }
+        // If a branch/call target has no label, NASM emits an
+        // R_386_PC8/PC32 relocation against the NULL symbol, which
+        // the linker cannot resolve. Force raw bytes in that case.
+        let force_raw = !ctx.loose_encoding
+            && is_branch(insn)
+            && get_branch_target(insn).is_some_and(|t| sym_map.name_for(t).is_none());
+        if ctx.loose_encoding || (!force_raw && nasm_re_encodes_identically(insn, slice)) {
+            // Align the hex comment at tab-stop column 56.
+            // Compute visual column by simulating 8-stop tab expansion.
+            let vis: usize = formatted.chars().fold(0, |col, c| {
+                if c == '\t' {
+                    ((col / 8) + 1) * 8
+                } else {
+                    col + 1
+                }
+            });
+            let tabs = 7usize.saturating_sub(vis / 8).max(1);
+            writeln!(
+                self.out,
+                "{formatted}{}\t; {raw_hex}",
+                "\t".repeat(tabs - 1)
+            )
+            .unwrap();
+        } else {
+            // NASM would re-encode differently (shorter form, prefix order,
+            // opcode alias), or the branch target has no label.
+            let cmt = format!("{}  [{}]", formatted.trim(), raw_hex);
+            self.raw_with_syms(slice, insn, &cmt);
+        }
+        insn_len
+    }
+
+    /// Emit the `len` bytes of the instruction at `off` as one `db` each, with
+    /// the labels inside it between them. The label at `off` is already out.
+    fn split_insn(&mut self, off: usize, len: usize) {
+        let ctx = self.ctx;
+        for k in 0..len {
+            if k > 0 {
+                let inner_va = ctx.fw.offset_to_va(off + k);
+                if ctx.symtab.symbols.contains_key(&inner_va) {
+                    writeln!(self.out).unwrap();
+                }
+                self.label(inner_va);
+            }
+            writeln!(self.out, "\tdb\t{:#04x}", ctx.fw.content[off + k]).unwrap();
+        }
+    }
+
+    /// Emit `slice` as `db`/`dd` directives, substituting any known firmware VA
+    /// appearing as a 4-byte little-endian value in the instruction bytes with a
+    /// `dd symbol` reference. Used for instructions that NASM would not
+    /// re-encode to the original firmware bytes, and for branches to targets
+    /// that have no label.
+    fn raw_with_syms(&mut self, slice: &[u8], insn: &Instruction, comment: &str) {
+        let (sym, out) = (self.sym_map, &mut self.out);
+        let mem_va = find_absolute_mem_ref(insn, |v| sym.is_known_va(v));
+        let imm_va = find_va_immediate(insn, |v| sym.is_known_va(v));
+        let addr_va = mem_va.or(imm_va);
+
+        let field = addr_va.and_then(|va| {
+            let pos = slice.windows(4).position(|w| w == va.to_le_bytes())?;
+            Some((va, pos))
+        });
+
+        // The comment goes on the first line.
+        let mut comment = Some(format!("  ; {comment}"));
+        let mut line = |text: String| {
+            writeln!(out, "\t{text}{}", comment.take().unwrap_or_default()).unwrap();
+        };
+        match field {
+            Some((va, pos)) => {
+                if pos > 0 {
+                    line(db_line(&slice[..pos]));
+                }
+                line(format!("dd\t{}", sym.name_or_hex(va)));
+                if pos + 4 < slice.len() {
+                    line(db_line(&slice[pos + 4..]));
+                }
+            }
+            None => line(db_line(slice)),
+        }
     }
 }
 
@@ -1558,112 +1638,6 @@ fn ext80_to_f64(exp_word: u32, mant_hi: u32, mant_lo: u32) -> f64 {
     let frac = (mantissa as f64) * (2.0f64).powi(-63);
     let val = frac * (2.0f64).powi(biased_exp - 16383);
     if sign == 1 { -val } else { val }
-}
-
-/// Emit the instruction `insn` at content offset `off`, whose label is
-/// already out, and return the bytes it covered: the instruction, or a
-/// whole jmp-over-NOP. An instruction with a label inside it is written
-/// as db bytes with the labels between them.
-fn emit_insn(
-    out: &mut String,
-    ctx: &OutputContext,
-    sym_map: &SymbolMap,
-    off: usize,
-    insn: &Instruction,
-) -> usize {
-    let content = &ctx.fw.content;
-    let insns = &ctx.code.insns;
-    let va = ctx.fw.offset_to_va(off);
-    let insn_len = insn.len();
-    if sym_map
-        .first_label_inside(ctx.fw.offset_to_va(off), insn_len)
-        .is_some()
-    {
-        emit_split_insn(out, ctx, sym_map, off, insn_len);
-        return insn_len;
-    }
-    let slice = &content[off..off + insn_len];
-    if lea_nop_len(slice) == Some(insn_len) {
-        writeln!(out, "\tNOP{insn_len}").unwrap();
-        return insn_len;
-    }
-    // NOP_JMP: `jmp short +N` where all N bytes after the jump
-    // are 0x90 NOPs that gap-filling made code.
-    // Dead labels (from discover_uncovered_code with no inbound ref)
-    // inside the span are allowed; they are absorbed by the macro.
-    if let Some(total) = nop_jmp_len(&content[off..]) {
-        let has_live_label_inside = (1..total).any(|k| {
-            let va = va + k as u32;
-            sym_map.is_known_va(va) && !ctx.dead_entries.contains(&va)
-        });
-        if !has_live_label_inside && (off + 2..off + total).all(|o| insns.contains_key(&o)) {
-            writeln!(out, "\tNOP_JMP {}", total - 2).unwrap();
-            return total;
-        }
-    }
-    let bits = insn_bits(insn);
-    let formatted = format_instruction(insn, sym_map, slice, bits, ctx.loose_encoding);
-    let mut raw_hex = String::new();
-    for (i, b) in slice.iter().enumerate() {
-        let sep = if i == 0 { "" } else { " " };
-        write!(raw_hex, "{sep}{b:02x}").unwrap();
-    }
-    // Name a known EV7 CSR offset immediate after the bytes,
-    // where tools/check_classification.py stops reading hex.
-    // Likewise a standard PC I/O port.
-    let next = insns.get(&(off + insn_len));
-    let name = crate::csr::csr_immediate_name(insn)
-        .map(str::to_string)
-        .or_else(|| crate::ioport::io_port_name(insn, next, sym_map));
-    if let Some(name) = name {
-        write!(raw_hex, "  {name}").unwrap();
-    }
-    // If a branch/call target has no label, NASM emits an
-    // R_386_PC8/PC32 relocation against the NULL symbol, which
-    // the linker cannot resolve. Force raw bytes in that case.
-    let force_raw = !ctx.loose_encoding
-        && is_branch(insn)
-        && get_branch_target(insn).is_some_and(|t| sym_map.name_for(t).is_none());
-    if ctx.loose_encoding || (!force_raw && nasm_re_encodes_identically(insn, slice)) {
-        // Align the hex comment at tab-stop column 56.
-        // Compute visual column by simulating 8-stop tab expansion.
-        let vis: usize = formatted.chars().fold(0, |col, c| {
-            if c == '\t' {
-                ((col / 8) + 1) * 8
-            } else {
-                col + 1
-            }
-        });
-        let tabs = 7usize.saturating_sub(vis / 8).max(1);
-        writeln!(out, "{formatted}{}\t; {raw_hex}", "\t".repeat(tabs - 1)).unwrap();
-    } else {
-        // NASM would re-encode differently (shorter form, prefix order,
-        // opcode alias), or the branch target has no label.
-        let cmt = format!("{}  [{}]", formatted.trim(), raw_hex);
-        emit_raw_with_syms(slice, insn, sym_map, &cmt, out);
-    }
-    insn_len
-}
-
-/// Emit the `len` bytes of the instruction at `off` as one `db` each, with
-/// the labels inside it between them. The label at `off` is already out.
-fn emit_split_insn(
-    out: &mut String,
-    ctx: &OutputContext,
-    sym_map: &SymbolMap,
-    off: usize,
-    len: usize,
-) {
-    for k in 0..len {
-        if k > 0 {
-            let inner_va = ctx.fw.offset_to_va(off + k);
-            if ctx.symtab.symbols.contains_key(&inner_va) {
-                writeln!(out).unwrap();
-            }
-            emit_label(out, ctx, sym_map, inner_va);
-        }
-        writeln!(out, "\t{}", db_line(&ctx.fw.content[off + k..=off + k])).unwrap();
-    }
 }
 
 /// Length of the LEA ESI alignment NOP at the start of `bytes`, which is
