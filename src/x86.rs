@@ -8,6 +8,16 @@ use iced_x86::{
 /// The segment override prefixes: ES, CS, SS, DS, FS and GS.
 const SEG_PREFIXES: [u8; 6] = [0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65];
 
+/// Split `bytes` into its legacy prefixes (segment overrides, 66h, 67h, LOCK,
+/// REPNE, REP) and the rest.
+fn split_prefixes(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let n = bytes
+        .iter()
+        .take_while(|b| SEG_PREFIXES.contains(b) || matches!(b, 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3))
+        .count();
+    bytes.split_at(n)
+}
+
 /// Decode one instruction from `bytes` at virtual address `va` using the given bit-width.
 /// Returns an invalid instruction (insn.is_invalid() == true) on failure.
 pub fn decode_insn_bits(bytes: &[u8], va: u32, bits: u32) -> Instruction {
@@ -30,17 +40,22 @@ pub enum OpcodeHint {
 /// The `OpcodeHint` that keeps the encoding of `bytes` (32-bit code)
 /// through NASM, for the forms NASM would shorten that a hint can pin.
 pub fn opcode_hint(bytes: &[u8]) -> Option<OpcodeHint> {
+    let (prefixes, op) = split_prefixes(bytes);
+    let o16 = prefixes.contains(&0x66);
+    // Under 67h, ModRM uses 16-bit addressing, which `modrm_len` and the
+    // [disp32] test below do not handle.
+    let a16 = prefixes.contains(&0x67);
+
     // MOV Sreg (`8e /r`) prefixed with 66h. NASM drops the prefix
     // unless it is spelled `o16`.
-    if bytes.len() >= 3 && bytes[0] == 0x66 && bytes[1] == 0x8e {
+    if o16 && op.len() >= 2 && op[0] == 0x8e {
         return Some(OpcodeHint::O16);
     }
 
     // The shift, imm8 and push/ALU forms below shorten their 16-bit forms,
     // behind a 66h prefix, the same way as their 32-bit forms.
-    let op = bytes.strip_prefix(&[0x66]).unwrap_or(bytes);
     // The 66h prefix makes an operand-size immediate 16 bits.
-    let (imm_len, strict_imm) = if op.len() < bytes.len() {
+    let (imm_len, strict_imm) = if o16 {
         (2, "strict word")
     } else {
         (4, "strict dword")
@@ -56,16 +71,19 @@ pub fn opcode_hint(bytes: &[u8]) -> Option<OpcodeHint> {
     // MOV AL/AX/EAX, [disp32] and MOV [disp32], AL/AX/EAX, after
     // any 66h prefix. Original uses `8a/8b/88/89 05 disp32` (ModRM 05 =
     // [disp32]); NASM assembles the compact `a0-a3 moffs32` form, one byte
-    // shorter. iced round-trips the long form.
-    if matches!(op, [0x88..=0x8b, 0x05, ..]) {
+    // shorter. iced round-trips the long form. The MOV_*_ABS macros take no
+    // other prefix.
+    if prefixes.iter().all(|&b| b == 0x66) && matches!(op, [0x88..=0x8b, 0x05, ..]) {
         return Some(OpcodeHint::MovAbs);
     }
 
     // `81 /r imm` or `69 /r imm` (IMUL r, r/m, imm) where the
     // immediate fits in a signed imm8. NASM uses `83 /r ib` / `6b /r ib`.
     // iced encoder preserves the original form.
-    if let [0x81 | 0x69, modrm @ ..] = op
+    if let [opc @ (0x81 | 0x69), modrm @ ..] = op
+        && !a16
         && !modrm.is_empty()
+        && !(*opc == 0x81 && is_accumulator(modrm[0]))
         && imm_fits_i8(op.get(1 + modrm_len(modrm)..), imm_len)
     {
         return Some(OpcodeHint::StrictImm(strict_imm));
@@ -91,18 +109,22 @@ fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
     if opcode_hint(bytes).is_some() {
         return false;
     }
-    // MOV AL/AX/EAX with [disp32] behind a segment override: the
-    // MOV_*_ABS macros take no segment.
-    let p = bytes
-        .iter()
-        .take_while(|b| SEG_PREFIXES.contains(b))
-        .count();
-    let p = p + usize::from(bytes.get(p) == Some(&0x66));
-    if matches!(bytes.get(p..p + 2), Some([0x88..=0x8b, 0x05])) {
+    let (prefixes, op) = split_prefixes(bytes);
+
+    // MOV AL/AX/EAX with [disp32] behind a prefix the MOV_*_ABS macros
+    // cannot carry.
+    if !prefixes.contains(&0x67) && matches!(op, [0x88..=0x8b, 0x05, ..]) {
         return true;
     }
 
-    let op = bytes.strip_prefix(&[0x66]).unwrap_or(bytes);
+    // An ALU op on AL, AX or EAX through `80 /r` or `81 /r`. NASM picks the
+    // accumulator form (`04`, `05`, ... `3d`), or `83 /r ib` for an imm8,
+    // and `strict` does not stop it taking the accumulator form.
+    if let [0x80 | 0x81, modrm, ..] = op
+        && is_accumulator(*modrm)
+    {
+        return true;
+    }
 
     // ModRM fields of the two register-operand forms below.
     let (op_mod, op_reg) = op.get(1).map_or((0, 0), |&m| (m >> 6, (m >> 3) & 7));
@@ -128,22 +150,21 @@ fn nasm_shortens_opcode(bytes: &[u8]) -> bool {
     // Segment overrides need no case here: NasmFormatter emits them with
     // show_useless_prefixes=true.
     // Skip string instructions where 0x67 changes address size (meaningful there).
-    let pfx = bytes.iter().take_while(|&&b| b == 0x67).count();
-    if pfx == 0 {
-        return false;
-    }
     // Exclude outs, movs, cmps and lods (6e/6f, a4–a7, ac/ad): 0x67 on these
     // changes SI/DI addressing size and is not a useless prefix. stos, scas,
     // ins, jcxz and loop are not listed; they land here as having no memory
     // operand and fall back to raw bytes.
     const SRC_ADDR_OPS: &[u8] = &[0x6e, 0x6f, 0xa4, 0xa5, 0xa6, 0xa7, 0xac, 0xad];
-    let rest = &bytes[pfx..];
-    let first_op = rest.get(usize::from(rest.first() == Some(&0x66)));
-    if first_op.is_some_and(|b| SRC_ADDR_OPS.contains(b)) {
+    if !prefixes.contains(&0x67) || op.first().is_some_and(|b| SRC_ADDR_OPS.contains(b)) {
         return false;
     }
-    let insn = decode_insn_bits(rest, 0, 32);
+    let insn = decode_insn_bits(bytes, 0, 32);
     !insn.is_invalid() && !has_memory_operand(&insn)
+}
+
+/// True if `modrm` names AL, AX or EAX as a register operand (mod=11, rm=0).
+fn is_accumulator(modrm: u8) -> bool {
+    modrm & 0xc7 == 0xc0
 }
 
 /// Length of the ModRM byte at the start of `bytes` together with the SIB
@@ -175,27 +196,17 @@ fn imm_fits_i8(imm: Option<&[u8]>, len: usize) -> bool {
 /// True when NASM would pick a shorter addressing form for the memory
 /// operand of `insn` (32-bit code).
 ///
-/// A zero disp8 on a base register keeps its byte through `format_with_nasm`'s
-/// `[byte 0+reg]`, so it is not listed here. A zero disp32 still shortens
-/// to disp8.
+/// A zero displacement on a base register keeps its size through
+/// `mem_operand_hint`'s `byte 0+` or `dword 0+`, and an index without a base
+/// keeps its form through `nosplit`, so neither is listed here.
 fn nasm_shortens_address(bytes: &[u8], insn: &Instruction) -> bool {
     if !has_memory_operand(insn) {
         return false;
     }
     let base = insn.memory_base();
     let index = insn.memory_index();
-    let scale = insn.memory_index_scale();
-    let disp8 = i8::try_from(insn.memory_displacement32() as i32).is_ok();
-
-    // [reg*2+disp32] -> [reg+reg*1+disp8] when disp fits int8.
-    if base == Register::None && index != Register::None && scale == 2 && disp8 {
-        return true;
-    }
-
-    // [reg*1+disp32] -> [reg+disp] without SIB.
-    if base == Register::None && index != Register::None && scale == 1 {
-        return true;
-    }
+    let disp = insn.memory_displacement32();
+    let disp8 = i8::try_from(disp as i32).is_ok();
 
     // Redundant SIB: index=ESP/no-index (SIB.index=4), base not ESP,
     // not [disp32].
@@ -207,9 +218,9 @@ fn nasm_shortens_address(bytes: &[u8], insn: &Instruction) -> bool {
         return true;
     }
 
-    // [base + disp32] where disp32 fits in a signed byte.
+    // [base + disp32] where a nonzero disp32 fits in a signed byte.
     // NASM uses mod=01 (disp8) instead of mod=10 (disp32).
-    base != Register::None && insn.memory_displ_size() == 4 && disp8
+    base != Register::None && insn.memory_displ_size() == 4 && disp8 && disp != 0
 }
 
 /// True if `bytes` starts with exactly one 67h (address-size) prefix.
@@ -227,25 +238,26 @@ const NOSPLIT: &str = "nosplit ";
 
 /// The keyword `format_with_nasm` puts at the start of the
 /// memory operand of `insn` so NASM keeps its encoding: `nosplit` for a
-/// no-base `[reg*2+disp]`, which NASM would rewrite as `[reg+reg*1+disp]`,
-/// and `byte 0+` or `dword 0+` for a zero displacement on a base register,
-/// which NASM would drop.
+/// no-base `[reg*2+disp]` or `[reg*1+disp]`, and `byte 0+` or `dword 0+`
+/// for a zero displacement on a base register, which NASM would drop.
 pub fn mem_operand_hint(insn: &Instruction) -> Option<&'static str> {
     if !has_memory_operand(insn) {
         return None;
     }
     let base = insn.memory_base();
-    if base == Register::None
-        && insn.memory_index() != Register::None
-        && insn.memory_index_scale() == 2
-    {
+    let index = insn.memory_index();
+    // NASM turns [reg*2] into [reg+reg] and [reg*1] into [reg].
+    if base == Register::None && index != Register::None && insn.memory_index_scale() <= 2 {
         return Some(NOSPLIT);
     }
     if insn.memory_displacement64() != 0 || base == Register::None {
         return None;
     }
     match insn.memory_displ_size() {
-        1 if base != Register::EBP && base != Register::BP => Some("byte 0+"),
+        // NASM keeps the disp8 of a lone [ebp] or [bp] itself.
+        1 if !(matches!(base, Register::EBP | Register::BP) && index == Register::None) => {
+            Some("byte 0+")
+        }
         4 => Some("dword 0+"),
         _ => None,
     }
@@ -256,18 +268,16 @@ pub fn mem_operand_hint(insn: &Instruction) -> Option<&'static str> {
 /// one- or two-byte opcode: elsewhere the byte it reads is not a ModRM.
 /// None under a 67h prefix, since 16-bit addressing has no SIB byte.
 fn sib_byte(bytes: &[u8]) -> Option<u8> {
-    let is_prefix =
-        |b: &&u8| SEG_PREFIXES.contains(b) || matches!(b, 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3);
-    let p = bytes.iter().take_while(is_prefix).count();
-    if bytes[..p].contains(&0x67) {
+    let (prefixes, op) = split_prefixes(bytes);
+    if prefixes.contains(&0x67) {
         return None;
     }
-    let modrm_off = p + 1 + usize::from(bytes.get(p) == Some(&0x0f));
-    let modrm = *bytes.get(modrm_off)?;
+    let modrm_off = 1 + usize::from(op.first() == Some(&0x0f));
+    let modrm = *op.get(modrm_off)?;
     if modrm >> 6 == 3 || modrm & 7 != 4 {
         return None;
     }
-    bytes.get(modrm_off + 1).copied()
+    op.get(modrm_off + 1).copied()
 }
 
 /// Returns true when the iced encoder, run at the instruction's own IP,
@@ -299,25 +309,8 @@ pub fn nasm_re_encodes_identically(insn: &Instruction, bytes: &[u8]) -> bool {
         return false;
     }
 
-    // [reg*2 + any_disp32] without a base register: the no-base SIB
-    // encoding always uses a 32-bit displacement, regardless of value.
-    // NASM would normally split [reg*2+disp] to [reg+reg*1+disp]
-    // (possibly shorter), but `nosplit` in the formatter output preserves
-    // the original encoding.
     let has_mem = has_memory_operand(insn);
-    let hint = mem_operand_hint(insn);
-    let nosplit = hint == Some(NOSPLIT);
-
-    // A zero-displacement hint with a segment override becomes
-    // "[byte 0+cs:reg]", which NASM rejects.
-    if hint.is_some() && !nosplit && insn.segment_prefix() != Register::None {
-        return false;
-    }
-
-    // Reject anything NASM would shorten. nosplit pins the address form, so
-    // only opcode and immediate shortening applies to it.
-    let opcode_shortens = nasm_shortens_opcode(bytes);
-    if opcode_shortens || (!nosplit && nasm_shortens_address(bytes, insn)) {
+    if nasm_shortens_opcode(bytes) || nasm_shortens_address(bytes, insn) {
         return false;
     }
     let mut enc = Encoder::new(32);
@@ -525,7 +518,10 @@ pub fn find_absolute_mem_ref(
 
 #[cfg(test)]
 mod tests {
-    use super::{nasm_shortens_opcode, opcode_hint, sib_byte};
+    use super::{
+        NOSPLIT, decode_insn_bits, mem_operand_hint, nasm_re_encodes_identically,
+        nasm_shortens_address, nasm_shortens_opcode, opcode_hint, sib_byte,
+    };
 
     #[test]
     fn shortens() {
@@ -533,9 +529,11 @@ mod tests {
             &[0x66, 0x8e, 0xd8],                               // o16: mov ds, ax
             &[0xc1, 0xe0, 0x01],                               // shift 1: shl eax, 1
             &[0x66, 0xc1, 0xeb, 0x01],                         // shift 1: shr bx, 1
+            &[0x2e, 0xc1, 0x20, 0x01],                         // shift 1: shl dword [cs:eax], 1
+            &[0x26, 0x66, 0x81, 0xc3, 0x05, 0x00],             // imm8: es add bx, 5
             &[0x8b, 0x05, 0x00, 0x10, 0x20, 0x00],             // mov abs: mov eax, [0x201000]
             &[0x2e, 0x66, 0x89, 0x05, 0x00, 0x10, 0x20, 0x00], // mov abs: mov cs:[..], ax
-            &[0x66, 0x81, 0xc0, 0x05, 0x00],                   // imm8: add ax, 5
+            &[0x66, 0x81, 0xc3, 0x05, 0x00],                   // imm8: add bx, 5
             &[0x66, 0x81, 0x04, 0x24, 0x05, 0x00],             // imm8: add word [esp], 5
             &[0x66, 0x81, 0x04, 0x25, 0, 0, 0, 0, 0x05, 0x00], // imm8: SIB disp32
             &[0x68, 0x05, 0x00, 0x00, 0x00],                   // imm8: push 5
@@ -548,10 +546,29 @@ mod tests {
             &[0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00],             // mov reg: mov eax, 1
             &[0x66, 0xc7, 0xc0, 0x01, 0x00],                   // mov reg: mov ax, 1
             &[0x67, 0x90],                                     // a16: a16 nop
+            &[0x2e, 0x67, 0x90],                               // a16: cs a16 nop
         ];
         for bytes in cases {
             assert!(
                 nasm_shortens_opcode(bytes) || opcode_hint(bytes).is_some(),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    /// NASM takes the accumulator form for these whatever the hint, so they
+    /// must go out as raw bytes.
+    #[test]
+    fn accumulator_alu_is_raw() {
+        let cases: &[&[u8]] = &[
+            &[0x80, 0xc0, 0x05],                   // add al, 5
+            &[0x66, 0x81, 0xc0, 0x05, 0x00],       // add ax, 5
+            &[0x26, 0x66, 0x81, 0xc0, 0x05, 0x00], // es add ax, 5
+            &[0x81, 0xf8, 0x00, 0x01, 0x00, 0x00], // cmp eax, 0x100
+        ];
+        for bytes in cases {
+            assert!(
+                nasm_shortens_opcode(bytes) && opcode_hint(bytes).is_none(),
                 "{bytes:02x?}"
             );
         }
@@ -564,7 +581,7 @@ mod tests {
             &[0x8e, 0xd8],                                     // mov ds, eax
             &[0xc1, 0xe0, 0x02],                               // shl eax, 2
             &[0x8b, 0x45, 0x08],                               // mov eax, [ebp+8]
-            &[0x66, 0x81, 0xc0, 0x00, 0x01],                   // add ax, 0x100
+            &[0x66, 0x81, 0xc3, 0x00, 0x01],                   // add bx, 0x100
             &[0x66, 0x81, 0x04, 0x25, 0, 0, 0, 0, 0x00, 0x01], // SIB disp32, 0x100
             &[0x68, 0x00, 0x01, 0x00, 0x00],                   // push 0x100
             &[0x05, 0x80, 0x00, 0x00, 0x00],                   // add eax, 128
@@ -588,5 +605,33 @@ mod tests {
     fn sib() {
         assert_eq!(sib_byte(&[0x8b, 0x44, 0x24, 0x08]), Some(0x24)); // mov eax, [esp+8]
         assert_eq!(sib_byte(&[0x67, 0x8b, 0x44, 0x20]), None); // mov eax, [si+0x20]
+        assert_eq!(sib_byte(&[0x2e, 0x8b, 0x44, 0x24, 0x08]), Some(0x24)); // mov eax, [cs:esp+8]
+    }
+
+    #[test]
+    fn mem_hints() {
+        let cases: &[(&[u8], u32, Option<&str>)] = &[
+            (&[0x8b, 0x83, 0, 0, 0, 0], 32, Some("dword 0+")), // mov eax, [ebx+0]
+            (&[0x8b, 0x43, 0x00], 32, Some("byte 0+")),        // mov eax, [ebx+0]
+            (&[0x8b, 0x45, 0x00], 32, None),                   // mov eax, [ebp+0]
+            (&[0x8b, 0x04, 0x05, 0x10, 0, 0, 0], 32, Some(NOSPLIT)), // [eax*1+0x10]
+            (&[0x8b, 0x04, 0x45, 0x10, 0, 0, 0], 32, Some(NOSPLIT)), // [eax*2+0x10]
+            (&[0x8b, 0x04, 0x85, 0x10, 0, 0, 0], 32, None),    // [eax*4+0x10]
+            (&[0x8b, 0x42, 0x00], 16, Some("byte 0+")),        // mov ax, [bp+si+0]
+            (&[0x8b, 0x46, 0x00], 16, None),                   // mov ax, [bp+0]
+        ];
+        for &(bytes, bits, hint) in cases {
+            let insn = decode_insn_bits(bytes, 0, bits);
+            assert_eq!(mem_operand_hint(&insn), hint, "{bytes:02x?}");
+            if bits == 32 {
+                assert!(!nasm_shortens_address(bytes, &insn), "{bytes:02x?}");
+            }
+        }
+        // A zero disp8 behind a segment override keeps its hint.
+        let bytes = [0x2e, 0x8b, 0x43, 0x00];
+        assert!(nasm_re_encodes_identically(
+            &decode_insn_bits(&bytes, 0, 32),
+            &bytes
+        ));
     }
 }

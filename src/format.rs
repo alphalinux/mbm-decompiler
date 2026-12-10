@@ -134,8 +134,16 @@ fn format_with_nasm(insn: &Instruction, bytes: &[u8], bits: u32, loose: bool) ->
     FORMATTER.with_borrow_mut(|f| f.format(insn, &mut output));
 
     if !loose {
-        if let Some(hint) = mem_operand_hint(insn) {
-            output = output.replacen('[', &format!("[{hint}"), 1);
+        if let Some(hint) = mem_operand_hint(insn)
+            && let Some(open) = output.find('[')
+        {
+            // After any segment override: NASM rejects `[byte 0+cs:ebx]`.
+            let at = open
+                + output[open..]
+                    .find(':')
+                    .filter(|&c| c == 3)
+                    .map_or(1, |c| c + 1);
+            output.insert_str(at, hint);
         }
 
         // NASM uses the short form of a `near` Jcc or jmp whose target is in
