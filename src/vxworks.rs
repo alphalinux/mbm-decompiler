@@ -33,6 +33,12 @@ impl Symbol {
     }
 }
 
+/// Size of a symbol table entry: next, name_ptr, value, type_word.
+pub const SYMTAB_ENTRY_LEN: usize = 16;
+
+/// Size of an SMV entry, six dwords.
+pub const SMV_ENTRY_LEN: usize = 24;
+
 /// A single raw symbol table entry, keyed by its content offset.
 /// Needed alongside `BTreeMap<u32, Symbol>` so alias entries (multiple
 /// entries with the same value-VA) all get their offsets recorded.
@@ -42,7 +48,7 @@ pub struct SymtabEntry {
     pub type_word: u32,
 }
 
-/// A Software Management Variable table entry (24-byte struct).
+/// A Software Management Variable table entry.
 /// Fields: name_ptr, getter, type_flags, validator, setter, initializer.
 pub struct SmvEntry {
     pub name_ptr: u32,
@@ -108,8 +114,8 @@ pub fn parse_symbol_table(fw: &Firmware) -> SymbolTable {
     let mut symbols: BTreeMap<u32, Symbol> = BTreeMap::new();
     let mut entries: BTreeMap<usize, SymtabEntry> = BTreeMap::new();
 
-    for off in (4..data.len().saturating_sub(11)).step_by(4) {
-        let [next, name_ptr, value, type_word] = read_dwords(data, off - 4);
+    for start in entry_starts(data.len(), SYMTAB_ENTRY_LEN) {
+        let [next, name_ptr, value, type_word] = read_dwords(data, start);
 
         // The standalone table is static, so no entry chains to another.
         if let Some(name) = name_strings.get(&name_ptr)
@@ -135,7 +141,7 @@ pub fn parse_symbol_table(fw: &Firmware) -> SymbolTable {
             // by-offset map, keyed by the entry's `next` field: every entry
             // recorded (handles aliases).
             entries.insert(
-                off - 4,
+                start,
                 SymtabEntry {
                     name_ptr,
                     value,
@@ -156,7 +162,7 @@ pub fn parse_symbol_table(fw: &Firmware) -> SymbolTable {
     let mut smv_entries: BTreeMap<usize, SmvEntry> = BTreeMap::new();
     // Plain identifier\0 strings (no leading '_') referenced by SMV entries.
     let mut plain_name_strings: HashMap<u32, String> = HashMap::new();
-    for off in (0..data.len().saturating_sub(23)).step_by(4) {
+    for off in entry_starts(data.len(), SMV_ENTRY_LEN) {
         // Skip if a VXSYM entry's name field is here.
         if off >= 4 && entries.contains_key(&(off - 4)) {
             continue;
@@ -252,4 +258,10 @@ fn is_identifier(bytes: &[u8]) -> bool {
     bytes
         .iter()
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+/// Dword-aligned offsets at which an `entry_len`-byte entry fits in `len`
+/// bytes.
+fn entry_starts(len: usize, entry_len: usize) -> impl Iterator<Item = usize> {
+    (0..(len + 1).saturating_sub(entry_len)).step_by(4)
 }

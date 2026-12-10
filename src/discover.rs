@@ -11,7 +11,9 @@ use std::ops::Range;
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
-use crate::firmware::{Firmware, cstring_len, is_str_byte, read_dwords, read_u32_le, text_run_len};
+use crate::firmware::{
+    Firmware, aligned_dwords, cstring_len, is_str_byte, read_dwords, read_u32_le, text_run_len,
+};
 use crate::vxworks::SymbolTable;
 use crate::x86::{
     get_branch_target, immediates, is_block_terminator, is_branch, is_conditional_branch,
@@ -312,13 +314,10 @@ pub fn fill_padding_gaps(
 pub fn is_emu387_entry(fw: &Firmware, off: usize) -> bool {
     let d: [u32; 4] = read_dwords(&fw.content, off);
     let is_mnemonic = fw.va_to_offset(d[0]).is_some_and(|str_off| {
-        let bytes = &fw.content[str_off..];
-        match bytes.iter().position(|&b| b == 0) {
-            Some(n) if (2..=12).contains(&n) => bytes[..n]
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || b == b' '),
-            _ => false,
-        }
+        cstring_len(&fw.content, str_off, 2, |b| {
+            b.is_ascii_alphanumeric() || b == b' '
+        })
+        .is_some_and(|n| n <= 13)
     });
     is_mnemonic && d[1] > 0 && d[1] < 0x1000 && d[2] & 0xf000_0000 != 0 && d[3] != 0
 }
@@ -510,19 +509,16 @@ pub fn discover_uncovered_code(
     }
 
     let mut entries: Vec<u32> = Vec::new();
-    // 4-byte-aligned offsets within a cleanly-terminated but too-short run.
-    // Starting a new scan from the interior of such a run would decode a
-    // cross-entry sequence that accumulates enough instructions to pass the
-    // MIN_INSNS threshold while covering the real entry's bytes as interior,
-    // which suppresses the correct label and causes ptr-to-interior errors.
-    let mut short_run_interiors: HashSet<usize> = HashSet::new();
+    // End of the last cleanly-terminated but too-short run. Starting a new
+    // scan from the interior of such a run would decode a cross-entry
+    // sequence that accumulates enough instructions to pass the MIN_INSNS
+    // threshold while covering the real entry's bytes as interior, which
+    // suppresses the correct label and causes ptr-to-interior errors.
+    let mut short_run_end = 0;
     let mut off = 0usize;
 
     while off + 4 <= len {
-        if coverage[off] != Cover::None
-            || bit16_offsets.contains(&off)
-            || short_run_interiors.contains(&off)
-        {
+        if coverage[off] != Cover::None || bit16_offsets.contains(&off) || off < short_run_end {
             off += 4;
             continue;
         }
@@ -619,11 +615,13 @@ pub fn discover_uncovered_code(
                 mark_insn(&mut coverage, start, insn_len);
             }
             code_offsets.extend(run.iter().map(|&(start, _)| start));
-        } else if hit_terminator && !overlaps_protected {
+        } else if hit_terminator
+            && !overlaps_protected
+            && let Some(&(start, insn_len)) = run.last()
+        {
             // Short but cleanly-terminated run (e.g. a 3-instruction dispatch
-            // stub): block scans from its interior (see short_run_interiors).
-            let run_end = run.last().map_or(off + 4, |&(s, l)| s + l);
-            short_run_interiors.extend((off + 4..run_end).step_by(4));
+            // stub): block scans from its interior (see short_run_end).
+            short_run_end = start + insn_len;
         }
         off += 4;
     }
@@ -654,10 +652,9 @@ pub fn pointed_to_functions(
         .flat_map(|(_, insn)| immediates(insn))
         .collect();
     targets.extend(
-        (0..content.len().saturating_sub(3))
-            .step_by(4)
-            .filter(|&off| !is_code[off..off + 4].contains(&true))
-            .map(|off| read_u32_le(content, off)),
+        aligned_dwords(content)
+            .filter(|&(off, _)| !is_code[off..off + 4].contains(&true))
+            .map(|(_, word)| word),
     );
     targets
         .into_iter()

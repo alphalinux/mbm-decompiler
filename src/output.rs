@@ -16,7 +16,9 @@ use crate::firmware::{
     Firmware, cstring_len, is_db_text_byte, read_dwords, read_u32_le, text_run_len,
 };
 use crate::format::{SymbolMap, escape_for_nasm, format_instruction, label_for_va, sanitize_sym};
-use crate::vxworks::{SYM_TYPE_BSS, SYM_TYPE_DATA, SYM_TYPE_TEXT, SymbolTable};
+use crate::vxworks::{
+    SMV_ENTRY_LEN, SYM_TYPE_BSS, SYM_TYPE_DATA, SYM_TYPE_TEXT, SYMTAB_ENTRY_LEN, SymbolTable,
+};
 use crate::x86::{
     find_absolute_mem_ref, find_va_immediate, get_branch_target, insn_bits, is_branch, is_call,
     nasm_re_encodes_identically,
@@ -421,21 +423,21 @@ impl RowSite<'_> {
     fn symtab_row(&self) -> Option<DataRow> {
         let symtab = self.ctx.symtab;
         if let Some(e) = symtab.smv_entries.get(&self.off)
-            && self.fits_any(24)
+            && self.fits_any(SMV_ENTRY_LEN)
         {
             let (name_ptr, getter) = (self.name(e.name_ptr), self.name(e.getter));
             let (validator, setter) = (self.name(e.validator), self.name(e.setter));
             let init = self.sym_map.name_or_zero(e.initializer);
             let type_flags = e.type_flags;
             return Some(DataRow::new(
-                24,
+                SMV_ENTRY_LEN,
                 format!(
                     "SMV\t{name_ptr}, {getter}, {type_flags:#010x}, {validator}, {setter}, {init}"
                 ),
             ));
         }
         if let Some(e) = symtab.entries.get(&self.off)
-            && self.fits_any(16)
+            && self.fits_any(SYMTAB_ENTRY_LEN)
         {
             // The type byte sits in bits 23:16 of the entry's last word.
             const TEXT: u32 = (SYM_TYPE_TEXT as u32) << 16;
@@ -449,7 +451,7 @@ impl RowSite<'_> {
             };
             let (name_ptr, value) = (self.name(e.name_ptr), self.name(e.value));
             return Some(DataRow::new(
-                16,
+                SYMTAB_ENTRY_LEN,
                 format!("VXSYM\t{name_ptr}, {value}, {type_arg}"),
             ));
         }

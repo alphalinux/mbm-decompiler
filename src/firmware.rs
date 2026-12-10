@@ -124,6 +124,15 @@ pub fn cstring_len(
     (n >= min_len && content.get(off + n) == Some(&0)).then_some(n + 1)
 }
 
+/// Each 4-byte-aligned offset in `content` with the dword there.
+pub fn aligned_dwords(content: &[u8]) -> impl Iterator<Item = (usize, u32)> + '_ {
+    let (words, _) = content.as_chunks::<4>();
+    words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (i * 4, u32::from_le_bytes(*w)))
+}
+
 /// Read the little-endian dword at `off`.
 #[inline]
 pub fn read_u32_le(b: &[u8], off: usize) -> u32 {

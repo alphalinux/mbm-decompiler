@@ -5,12 +5,14 @@
 use std::collections::{BTreeSet, HashSet};
 
 use crate::discover::{CodeMap, jump_table_base, jump_table_entries};
-use crate::firmware::{Firmware, cstring_len, is_db_text_byte, is_str_byte, read_u32_le};
+use crate::firmware::{
+    Firmware, aligned_dwords, cstring_len, is_db_text_byte, is_str_byte, read_u32_le,
+};
 use crate::format::SymbolMap;
 use crate::output::OutputContext;
-use crate::vxworks::{SYM_TYPE_BSS, SymbolTable};
+use crate::vxworks::{SMV_ENTRY_LEN, SYM_TYPE_BSS, SYMTAB_ENTRY_LEN, SymbolTable};
 use crate::x86::{
-    find_absolute_mem_ref, find_va_immediate, get_branch_target, is_bitop_reg_imm, is_branch,
+    address_immediate, find_absolute_mem_ref, find_va_immediate, get_branch_target, is_branch,
     is_conditional_branch,
 };
 
@@ -62,12 +64,9 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     // count interior false positives as references.
     let is_fw_va = |v| ctx.fw.contains_va(v);
     for insn in ctx.code.insns.values() {
-        let imm = (!is_bitop_reg_imm(insn))
-            .then(|| find_va_immediate(insn, is_fw_va))
-            .flatten();
         let found = [
             get_branch_target(insn),
-            imm,
+            address_immediate(insn, is_fw_va),
             find_absolute_mem_ref(insn, is_fw_va),
         ];
         refs.extend(
@@ -79,14 +78,11 @@ pub fn collect_referenced_auto_labels(ctx: &OutputContext) -> HashSet<u32> {
     }
 
     // Data words: every 4-byte-aligned offset that does not start an instruction.
-    for off in (0..content.len().saturating_sub(3)).step_by(4) {
-        if !ctx.code.insns.contains_key(&off) {
-            let word = read_u32_le(content, off);
-            if auto.contains(&word) {
-                refs.insert(word);
-            }
-        }
-    }
+    refs.extend(
+        aligned_dwords(content)
+            .filter(|(off, word)| !ctx.code.insns.contains_key(off) && auto.contains(word))
+            .map(|(_, word)| word),
+    );
 
     refs
 }
@@ -202,9 +198,7 @@ fn collect_code_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u32
         // All other instructions (including mov reg,imm32) use the string-interior
         // filter below to suppress numeric constants that coincidentally fall in
         // the firmware VA range (e.g. arithmetic operands inside string data).
-        let imm = (!is_bitop_reg_imm(insn))
-            .then(|| find_va_immediate(insn, is_fw_va))
-            .flatten();
+        let imm = address_immediate(insn, is_fw_va);
         let mem = find_absolute_mem_ref(insn, is_fw_va);
         for target in [imm, mem].into_iter().flatten() {
             if !sym_map.is_known_va(target) && !is_interior_target(ctx, target) {
@@ -343,25 +337,24 @@ pub fn compute_auto_labels(ctx: &OutputContext) -> (HashSet<u32>, HashSet<u32>) 
     let mut labels = code_targets.clone();
     collect_data_pointer_targets(ctx, &bootstrap_map, &mut labels);
 
-    // Remove labels at any interior byte of VXSYM (16-byte) and SMV (24-byte)
-    // entries. False-positive auto-labels can land on any byte inside an
-    // entry, not just field boundaries; any interior label blocks the macro
-    // emitter.
+    // Remove labels at any interior byte of VXSYM and SMV entries.
+    // False-positive auto-labels can land on any byte inside an entry, not
+    // just field boundaries; any interior label blocks the macro emitter.
     //
     // Also remove labels at the START of an entry that collect_code_targets
     // did not find. These arise when a data-pointer scan added the VA,
     // but the data word that pointed here is consumed by the VXSYM/SMV macro
     // emitter; the resulting `dd L_0x...` reference never appears in the output,
     // leaving the auto-label orphaned.
-    let entries = (ctx.symtab.entries.keys().map(|&o| (o, 16)))
-        .chain(ctx.symtab.smv_entries.keys().map(|&o| (o, 24)));
+    let entries = (ctx.symtab.entries.keys().map(|&o| (o, SYMTAB_ENTRY_LEN)))
+        .chain(ctx.symtab.smv_entries.keys().map(|&o| (o, SMV_ENTRY_LEN)));
     for (entry_off, size) in entries {
         let start_va = ctx.fw.offset_to_va(entry_off);
         if !code_targets.contains(&start_va) {
             labels.remove(&start_va);
         }
-        for delta in 1..size {
-            labels.remove(&(start_va + delta));
+        for off in entry_off + 1..entry_off + size {
+            labels.remove(&ctx.fw.offset_to_va(off));
         }
     }
 
