@@ -1,0 +1,44 @@
+Forward READ (0x0E05) and WRITE (0x0E06) to the CMM
+
+A host-sent 0x0E05 or 0x0E06 gets status 0x0005 back from lkup_cmd (the
+dispatcher at 0x125691 writes it) because neither has a pmuscmdtbl row.
+CMM memory can then only be read through the MBM CLI `e cmm0`, at about
+140 B/s, and EV7 registers cannot be written from the network at all.
+
+The CMM's smlan_rx dispatches 0x0E05 to smlan_memread and 0x0E06 to
+smlan_memwrite for CMM-local addresses, and both to smlan_ev7_dispatch
+when the destination is an EV7 IP (0x30028/0x3002c). Type 2 pmus_forward
+rows, matching every other CMM-serviced opcode, give host-driven CMM
+memory access and EV7 IPR/CSR/memory reads and writes. 0x050E is not an
+EV7 read opcode and does not exist in the CMM; 0x0E05 with an EV7
+destination is the real path.
+
+The writes are needed to arm the OCLA (set bit 63 of the OCLA0 register
+at 0x26020, space 4) while the machine is healthy. The OCLA is found
+disabled after every reset and only the CMM's ocladump enables it, far
+too late to have captured a hang.
+
+0x0E05 takes the duplicate 0x0506 row, which lkup_cmd never reaches.
+0x0E06 takes 0x0803 (Load Test Version): cli_loadTestVersion has no
+caller in the MBM image.
+
+--- a/output/firmware.nasm
++++ b/output/firmware.nasm
+@@ -498521,7 +498521,7 @@
+ 	PMUS_ENTRY	0x00020321, pmus_forward
+ 	PMUS_ENTRY	0x00020801, pmus_forward
+ 	PMUS_ENTRY	0x00020802, pmus_forward
+-	PMUS_ENTRY	0x00020803, pmus_forward
++	PMUS_ENTRY	0x00020e06, pmus_forward	; PATCH: forward 0x0E06 WRITE in place of 0x0803 Load Test Version.
+ 	PMUS_ENTRY	0x0002050a, pmus_forward	; PATCH: forward 0x050A (EV7 scan dump) in place of 0x0804 Disable Test Version.
+ 	PMUS_ENTRY	0x00020506, pmus_forward
+ 	PMUS_ENTRY	0x00020310, pmus_forward
+@@ -498546,7 +498546,7 @@
+ 	PMUS_ENTRY	0x00020b02, pmus_forward
+ 	PMUS_ENTRY	0x00020b04, pmus_forward
+ 	PMUS_ENTRY	0x00020b03, pmus_forward
+-	PMUS_ENTRY	0x00020506, pmus_forward
++	PMUS_ENTRY	0x00020e05, pmus_forward	; PATCH: forward 0x0E05 READ in place of the duplicate 0x0506.
+ 	PMUS_ENTRY	0x00020e0a, pmus_forward
+ 	PMUS_ENTRY	0x00020415, pmus_forward
+ 	PMUS_ENTRY	0x00020322, pmus_forward
