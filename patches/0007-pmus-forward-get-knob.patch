@@ -1,0 +1,23 @@
+Forward Get Knob (0x0E01) to the MBM
+
+A host-sent 0x0E01 gets status 0x0005 back and the MBM console logs
+`~SRV-E-(pmus_NN) command e01 is invalid`, because pmuscmdtbl has no row
+for it, so SMVs can only be read with `show <name>` on the serial
+console. The MBM registers the whole 0x0E00-0x0EFF group (sm_register
+at the miscellaneous group task), so a type 2 pmus_forward row reaches
+that handler when the request is addressed to the MBM (10.0.0.1).
+
+The row takes 0x0A02 (Set EEROM Data), a write to FRU EEPROMs that no
+tool uses. Host-sent 0x0A02 stops working; the MBM CLI is unaffected.
+
+--- a/output/firmware.nasm
++++ b/output/firmware.nasm
+@@ -498542,7 +498542,7 @@
+ 	PMUS_ENTRY	0x0002090a, pmus_forward
+ 	PMUS_ENTRY	0x0002090b, pmus_forward
+ 	PMUS_ENTRY	0x00020a01, pmus_forward
+-	PMUS_ENTRY	0x00020a02, pmus_forward
++	PMUS_ENTRY	0x00020e01, pmus_forward	; PATCH: forward 0x0E01 (Get Knob) in place of 0x0A02 Set EEROM Data.
+ 	PMUS_ENTRY	0x00020b02, pmus_forward
+ 	PMUS_ENTRY	0x00020b04, pmus_forward
+ 	PMUS_ENTRY	0x00020b03, pmus_forward
