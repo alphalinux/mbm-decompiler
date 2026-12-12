@@ -1,0 +1,39 @@
+Forward EV7 scan mode (0x0503) and scan dump (0x050A) to the CMM
+
+pmuscmdtbl has no row for either, so lkup_cmd rejects both. 0x050A makes
+the CMM JTAG-scan an EV7 and TFTP the dump out. That works on a halted or
+wedged EV7 too, and is the only network route to capture one: there is
+no logout frame, the 0x680 machine check cannot reach a halted core, and
+the CMM> CLI is serial-only.
+
+0x050A alone produces an empty .sd, because the target EV7's scan clock
+(bit 0x8 of I/O port 0x508/0x50a) is never set. Only the CMM's
+set_cpu_scan_enable sets it, reached through SM 0x0503 or the CMM
+console, so a host sends 0x0503 first.
+
+Both are type 2 pmus_forward rows. 0x0503 takes the duplicate 0x0903
+row, which lkup_cmd never reaches. 0x050A takes 0x0804 (Disable Test
+Version): cli_disableTestVersion has no caller in the MBM image, so only
+host-sent requests for a test-firmware feature nothing here uses lose
+it.
+
+--- a/output/firmware.nasm
++++ b/output/firmware.nasm
+@@ -498522,7 +498522,7 @@
+ 	PMUS_ENTRY	0x00020801, pmus_forward
+ 	PMUS_ENTRY	0x00020802, pmus_forward
+ 	PMUS_ENTRY	0x00020803, pmus_forward
+-	PMUS_ENTRY	0x00020804, pmus_forward
++	PMUS_ENTRY	0x0002050a, pmus_forward	; PATCH: forward 0x050A (EV7 scan dump) in place of 0x0804 Disable Test Version.
+ 	PMUS_ENTRY	0x00020506, pmus_forward
+ 	PMUS_ENTRY	0x00020310, pmus_forward
+ 	PMUS_ENTRY	0x00020311, pmus_forward
+@@ -498531,7 +498531,7 @@
+ 	PMUS_ENTRY	0x00020901, pmus_forward
+ 	PMUS_ENTRY	0x00020902, pmus_forward
+ 	PMUS_ENTRY	0x00010903, pmus_direct	; PATCH: route 0x0903 direct to the MBM.
+-	PMUS_ENTRY	0x00020903, pmus_forward
++	PMUS_ENTRY	0x00020503, pmus_forward	; PATCH: forward 0x0503 (EV7 scan mode) in place of the duplicate 0x0903.
+ 	PMUS_ENTRY	0x00010908, pmus_direct	; PATCH: route 0x0908 direct to the MBM.
+ 	PMUS_ENTRY	0x0001090e, pmus_direct	; PATCH: route 0x090E direct to the MBM.
+ 	PMUS_ENTRY	0x0002090c, pmus_forward
