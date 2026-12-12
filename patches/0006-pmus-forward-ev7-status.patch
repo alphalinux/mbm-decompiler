@@ -1,0 +1,28 @@
+Forward EV7 POST status (0x050B) and VRM status (0x090F) to the CMM
+
+Both get status 0x0005 back because pmuscmdtbl has no row for them, and
+for 0x050B the MBM console logs `~SRV-E-(pmus_NN) command 50b is
+invalid`. The CMM implements both: 0x050B as ev7_additional_status
+(ZBOX and RIMM POST failures) and 0x090F as smlan_handler_get_ev7_status
+(0x03fb5411; 6-byte body: EV7 presence mask, power status, VRM fault
+mask). The MBM's own cli_getVRMStatus (0x001776c0) serves only its CLI.
+Type 2 pmus_forward rows are all they need. Send both to 10.0.1.0.
+
+0x050B takes 0x0322 (Get PBM Configuration). A single-drawer ES47 has no
+PBM, so that opcode only ever answers 0x0005 there; a system with a PBM
+would lose host-sent 0x0322. 0x090F takes 0x0332 (Get PCI Slot Info),
+which has no handler on the MBM or the CMM.
+
+--- a/output/firmware.nasm
++++ b/output/firmware.nasm
+@@ -498549,8 +498549,8 @@
+ 	PMUS_ENTRY	0x00020e05, pmus_forward	; PATCH: forward 0x0E05 READ in place of the duplicate 0x0506.
+ 	PMUS_ENTRY	0x00020e0a, pmus_forward
+ 	PMUS_ENTRY	0x00020415, pmus_forward
+-	PMUS_ENTRY	0x00020322, pmus_forward
+-	PMUS_ENTRY	0x00020332, pmus_forward
++	PMUS_ENTRY	0x0002050b, pmus_forward	; PATCH: forward 0x050B (EV7 POST Status) in place of 0x0322 Get PBM Configuration.
++	PMUS_ENTRY	0x0002090f, pmus_forward	; PATCH: forward 0x090F (Get VRM Status) in place of 0x0332 Get PCI Slot Info.
+ 	PMUS_ENTRY	0x00020909, pmus_forward
+ 	PMUS_ENTRY	0x00020416, pmus_forward
+ 	PMUS_ENTRY	0x00030401, pmus_partcoord
