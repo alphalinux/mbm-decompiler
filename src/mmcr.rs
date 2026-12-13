@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! AMD Élan SC520 memory-mapped configuration region (MMCR) registers.
+//! AMD Elan SC520 memory-mapped configuration region (MMCR) registers.
 //!
-//! The MBM CPU is an Élan SC520, whose MMCR sits at its default base,
+//! The MBM CPU is an Elan SC520, whose MMCR sits at its default base,
 //! 0xfffef000. The firmware reaches the registers by absolute address,
 //! as immediates, memory operands and in the hwElanRegs init tables.
 //!
 //! The names and offsets are the mnemonics of Table 1-1, "Memory-Mapped
-//! Configuration Region (MMCR) Registers (By Offset)", in the Élan SC520
+//! Configuration Region (MMCR) Registers (By Offset)", in the Elan SC520
 //! Microcontroller Register Set Manual. Only a register's own address is
 //! named: a byte access inside a wider register stays numeric.
 

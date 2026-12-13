@@ -148,7 +148,7 @@ fn target_is_insn_interior(ctx: &OutputContext, t_off: usize) -> bool {
 /// Walk all code offsets, disassemble, and collect firmware VAs that need
 /// auto-generated labels:
 /// - direct branch/call targets
-/// - firmware VA immediates in non-branch instructions (push, mov, cmp, etc.)
+/// - firmware VA immediates in instructions other than branches, cmp and test
 /// - firmware VA memory references [abs32]
 fn collect_code_targets(ctx: &OutputContext, sym_map: &SymbolMap) -> HashSet<u32> {
     let is_fw_va = |v| ctx.fw.contains_va(v);

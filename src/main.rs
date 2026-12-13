@@ -290,7 +290,7 @@ fn finalize_labels(base: &OutputContext, uncovered_entries: &[u32]) -> String {
             !auto_labels.contains(va)
                 && fw
                     .va_to_offset(*va)
-                    .is_some_and(|off| !base.code.shadowed.contains(&off))
+                    .is_some_and(|off| !code.shadowed.contains(&off))
         })
         .collect();
     auto_labels.extend(dead_entries.iter().copied());
