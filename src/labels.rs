@@ -18,7 +18,7 @@ use crate::x86::{
 
 /// Scan an ASM string and return the set of auto-label VAs that are actually
 /// *referenced* (appear somewhere other than their own definition line).
-/// Definition lines have the form `L_0x<hex>:` at the start; all other
+/// Definition lines start with `L_0x<hex>:` or `L_0x<hex> equ`; all other
 /// occurrences are references.
 pub fn referenced_auto_labels(asm: &str) -> HashSet<u32> {
     /// The leading hex digits of `s`, and the rest.
@@ -27,10 +27,10 @@ pub fn referenced_auto_labels(asm: &str) -> HashSet<u32> {
     }
     let mut refs: HashSet<u32> = HashSet::new();
     for line in asm.lines() {
-        // Skip definition lines: `L_0x<hex>:` (optional trailing whitespace/comment)
+        // Skip definition lines: `L_0x<hex>:` and `L_0x<hex> equ $ + k`.
         if let Some((hex, rest)) = line.trim_start().strip_prefix("L_0x").map(split_hex)
             && !hex.is_empty()
-            && rest.starts_with(':')
+            && (rest.starts_with(':') || rest.trim_start().starts_with("equ "))
         {
             continue;
         }
