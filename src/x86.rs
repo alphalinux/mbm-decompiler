@@ -392,7 +392,6 @@ pub fn is_block_terminator(insn: &Instruction) -> bool {
             | Mnemonic::Jmp
             | Mnemonic::Iret
             | Mnemonic::Iretd
-            | Mnemonic::Iretq
     )
 }
 
