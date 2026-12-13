@@ -48,7 +48,7 @@ pub struct SymtabEntry {
     pub type_word: u32,
 }
 
-/// A Software Management Variable table entry.
+/// A variable-table entry, emitted with the SMV macro.
 /// Fields: name_ptr, getter, type_flags, validator, setter, initializer.
 pub struct SmvEntry {
     pub name_ptr: u32,
@@ -151,7 +151,7 @@ pub fn parse_symbol_table(fw: &Firmware) -> SymbolTable {
         }
     }
 
-    // Step 2b: scan for SMV (Software Management Variable) entries.
+    // Step 2b: scan for SMV (variable-table) entries.
     // Each entry is a 24-byte (6-dword) struct at a 4-byte-aligned offset:
     //   +0: name_ptr (must be in name_strings, or an inline plain identifier\0)
     //   +4: getter (firmware VA)

@@ -16,7 +16,7 @@ VXSYM_BSS	equ 0x00090000
 	dd	%3
 %endmacro
 
-; SMV: Software Management Variable entry (24-byte struct)
+; SMV: variable-table entry (name, getter, flags, validator, setter, init)
 %macro SMV 6
 	dd	%1
 	dd	%2
