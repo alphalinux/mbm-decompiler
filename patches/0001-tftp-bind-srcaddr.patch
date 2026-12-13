@@ -1,0 +1,36 @@
+Bind the update TFTP socket to 10.0.0.1
+
+The MBM `update` firmware download fails before it sends a packet.
+tftpInit binds the TFTP socket to INADDR_ANY, so the stack picks the
+source address from the routing table, which has no route to a 10.0.0.x
+TFTP server, and sendto() in tftpSend fails. The errno it prints,
+0x320001 (S_hostLib_UNKNOWN_HOST), is stale, left by hostGetByName in
+tftpPeerSet before its inet_addr fallback succeeded.
+
+Set sin_addr to 10.0.0.1, the FSL/SM interface, which has a directly
+connected route to 10.0.0.0/24. The store replaces the 'mov word
+[ebp-0xe],0' (bzero already cleared sin_port) and is a byte longer, so
+the padding after it shrinks from NOP6+NOP7 to NOP6+NOP6 and tftpInit
+keeps its size.
+
+--- a/output/firmware.nasm
++++ b/output/firmware.nasm
+@@ -349995,7 +349995,7 @@
+ 	call	bzero					; e8 55 a6 fc ff
+ 	add	esp,8					; 83 c4 08
+ 	mov	byte [ebp-0xf],2			; c6 45 f1 02
+-	mov	word [ebp-0xe],0			; 66 c7 45 f2 00 00
++	mov	dword [ebp-0xc],0x0100000a		; PATCH: bind to 10.0.0.1.
+ 	push	0x10					; 6a 10
+ 	push	ebx					; 53
+ 	mov	eax,[esi+0xb4]				; 8b 86 b4 00 00 00
+@@ -350006,8 +350006,8 @@
+ 	je	short L_0x0021da00			; 74 11
+ 	mov	eax,esi					; 89 f0
+ 	jmp	short L_0x0021da17			; eb 24
++	NOP6					; PATCH: was NOP6+NOP7.
+ 	NOP6
+-	NOP7
+ L_0x0021da00:
+ 	push	esi					; 56
+ 	call	free					; e8 9a 52 fc ff

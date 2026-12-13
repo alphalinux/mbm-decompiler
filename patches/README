@@ -1,0 +1,11 @@
+Patches to the decompiled firmware.nasm, applied in order by `make patch`.
+`make patched.bin` applies them and builds output/firmware.bin.
+
+Every patch overwrites bytes in place; none inserts. A patch that inserts
+bytes shifts everything after it, and the decompiler's absolute-pointer
+handling does not survive that.
+
+A dropped patch registered 0x0D06 (uptime) by inserting a 12-byte
+pmuscmdtbl entry. Flashed to an ES47 on 2026-08-12, the MBM hung
+at boot and needed a physical reset and a reflash from FSL. Registering
+0x0D06 still needs a row taken from an entry that is not needed.
