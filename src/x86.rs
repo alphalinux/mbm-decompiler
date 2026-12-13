@@ -533,16 +533,17 @@ mod tests {
         nasm_shortens_address, nasm_shortens_opcode, opcode_hint, sib_byte,
     };
 
+    /// NASM would shorten these. An opcode hint keeps the first set
+    /// bit-identical; the second has none and must go out as raw bytes.
     #[test]
     fn shortens() {
-        let cases: &[&[u8]] = &[
+        let hinted: &[&[u8]] = &[
             &[0x66, 0x8e, 0xd8],                               // o16: mov ds, ax
             &[0xc1, 0xe0, 0x01],                               // shift 1: shl eax, 1
             &[0x66, 0xc1, 0xeb, 0x01],                         // shift 1: shr bx, 1
             &[0x2e, 0xc1, 0x20, 0x01],                         // shift 1: shl dword [cs:eax], 1
             &[0x26, 0x66, 0x81, 0xc3, 0x05, 0x00],             // imm8: es add bx, 5
             &[0x8b, 0x05, 0x00, 0x10, 0x20, 0x00],             // mov abs: mov eax, [0x201000]
-            &[0x2e, 0x66, 0x89, 0x05, 0x00, 0x10, 0x20, 0x00], // mov abs: mov cs:[..], ax
             &[0x66, 0x81, 0xc3, 0x05, 0x00],                   // imm8: add bx, 5
             &[0x66, 0x81, 0x04, 0x24, 0x05, 0x00],             // imm8: add word [esp], 5
             &[0x66, 0x81, 0x04, 0x25, 0, 0, 0, 0, 0x05, 0x00], // imm8: SIB disp32
@@ -550,6 +551,13 @@ mod tests {
             &[0x05, 0x7f, 0x00, 0x00, 0x00],                   // imm8: add eax, 127
             &[0x81, 0xc3, 0xff, 0xff, 0xff, 0xff],             // imm8: add ebx, -1
             &[0x69, 0xc0, 0x10, 0x00, 0x00, 0x00],             // imm8: imul eax, eax, 16
+        ];
+        for bytes in hinted {
+            assert!(opcode_hint(bytes).is_some(), "{bytes:02x?}");
+            assert!(!nasm_shortens_opcode(bytes), "{bytes:02x?}");
+        }
+        let raw: &[&[u8]] = &[
+            &[0x2e, 0x66, 0x89, 0x05, 0x00, 0x10, 0x20, 0x00], // mov abs: mov cs:[..], ax
             &[0xff, 0xc0],                                     // short reg: inc eax
             &[0x66, 0xff, 0xc8],                               // short reg: dec ax
             &[0xff, 0xf3],                                     // short reg: push ebx
@@ -558,11 +566,9 @@ mod tests {
             &[0x67, 0x90],                                     // a16: a16 nop
             &[0x2e, 0x67, 0x90],                               // a16: cs a16 nop
         ];
-        for bytes in cases {
-            assert!(
-                nasm_shortens_opcode(bytes) || opcode_hint(bytes).is_some(),
-                "{bytes:02x?}"
-            );
+        for bytes in raw {
+            assert!(opcode_hint(bytes).is_none(), "{bytes:02x?}");
+            assert!(nasm_shortens_opcode(bytes), "{bytes:02x?}");
         }
     }
 
