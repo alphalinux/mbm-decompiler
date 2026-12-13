@@ -49,7 +49,7 @@ pub struct OutputContext<'a> {
     /// byte/dword 0+, a32, o16, MOV_*_ABS) and emit instructions as text
     /// rather than raw bytes, except those with a label inside. Output is
     /// more readable but not bit-identical on reassembly.
-    pub loose_encoding: bool,
+    pub loose: bool,
 }
 
 /// The label sets of a context that has none yet.
@@ -63,7 +63,7 @@ impl<'a> OutputContext<'a> {
         text_end_va: u32,
         code: &'a CodeMap,
         annotations: &'a Annotations,
-        loose_encoding: bool,
+        loose: bool,
     ) -> Self {
         Self {
             fw,
@@ -73,7 +73,7 @@ impl<'a> OutputContext<'a> {
             annotations,
             auto_labels: &NO_LABELS,
             dead_entries: &NO_LABELS,
-            loose_encoding,
+            loose,
         }
     }
 
@@ -1490,7 +1490,7 @@ impl Emitter<'_> {
             }
         }
         let bits = insn_bits(insn);
-        let formatted = format_instruction(insn, sym_map, slice, bits, ctx.loose_encoding);
+        let formatted = format_instruction(insn, sym_map, slice, bits, ctx.loose);
         let hex: Vec<String> = slice.iter().map(|b| format!("{b:02x}")).collect();
         let mut raw_hex = hex.join(" ");
         // Name a known EV7 CSR offset immediate after the bytes,
@@ -1506,10 +1506,10 @@ impl Emitter<'_> {
         // If a branch/call target has no label, NASM emits an
         // R_386_PC8/PC32 relocation against the NULL symbol, which
         // the linker cannot resolve. Force raw bytes in that case.
-        let force_raw = !ctx.loose_encoding
+        let force_raw = !ctx.loose
             && is_branch(insn)
             && get_branch_target(insn).is_some_and(|t| sym_map.name_for(t).is_none());
-        if ctx.loose_encoding || (!force_raw && nasm_re_encodes_identically(insn, slice)) {
+        if ctx.loose || (!force_raw && nasm_re_encodes_identically(insn, slice)) {
             // Align the hex comment at tab-stop column 56.
             // Compute visual column by simulating 8-stop tab expansion.
             let vis: usize = formatted.chars().fold(0, |col, c| {
