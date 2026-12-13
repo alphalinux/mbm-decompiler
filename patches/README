@@ -1,11 +1,60 @@
 Patches to the decompiled firmware.nasm, applied in order by `make patch`.
 `make patched.bin` applies them and builds output/firmware.bin.
 
+  0001       MBM `update`: bind the TFTP socket to 10.0.0.1
+  0002       start the fans at speed 1 at power-on
+  0003-0007  pmuscmdtbl: which SM opcodes the PMUS accepts from the
+             network and where it routes them
+
+The patches target a single-drawer ES47: 0006 gives up 0x0322 (Get PBM
+Configuration), which a system with a PBM needs.
+
 Every patch overwrites bytes in place; none inserts. A patch that inserts
 bytes shifts everything after it, and the decompiler's absolute-pointer
 handling does not survive that.
+
+pmuscmdtbl
+----------
+
+lkup_cmd scans the table linearly and stops at the first matching opcode.
+The row index it returns is only used to read that row, so a row's
+position does not matter. Since the table cannot grow, a new opcode has
+to take a row that is not needed:
+
+  row given up                    now
+  duplicate 0x0903                0x0503 EV7 scan mode         0004
+  0x0804 Disable Test Version     0x050A EV7 scan dump         0004
+  duplicate 0x0506                0x0E05 READ                  0005
+  0x0803 Load Test Version        0x0E06 WRITE                 0005
+  0x0322 Get PBM Configuration    0x050B EV7 POST status       0006
+  0x0332 Get PCI Slot Info        0x090F Get VRM Status        0006
+  0x0A02 Set EEROM Data           0x0E01 Get Knob              0007
+
+Type 2 (pmus_forward) rows send the request on to the destination the
+client put in the packet: 10.0.0.1 for the MBM, 10.0.1.0 for the CMM.
+Never address one to the PMUS itself (10.253.0.1): pmus_forward sends it
+back to the PMUS, and it loops (see 0003).
 
 A dropped patch registered 0x0D06 (uptime) by inserting a 12-byte
 pmuscmdtbl entry. Flashed to an ES47 on 2026-08-12, the MBM hung
 at boot and needed a physical reset and a reflash from FSL. Registering
 0x0D06 still needs a row taken from an entry that is not needed.
+
+Hardware testing
+----------------
+
+The full set was flashed to an ES47 on 2026-12-12 (`update mbmfw`, then
+`resetmicro all`) and the MBM booted normally. In that image 0x050A and
+0x0E06 sat in the original 0x0E07 and 0x0E0B rows, and those two had
+moved to the 0x0804 and 0x0803 rows; the rows were the same, only their
+order differed. Results:
+
+- 0x050B to 10.0.1.0 returns status 0 from the CMM (an empty reply with
+  the partition off or on) where it used to return 0x0005 and log
+  `command 50b is invalid`.
+- 0x0E07 (Echo) to 10.0.1.0 round-trips. The body is a LE u16 length n
+  (at most 0x9d0), then n bytes, and the CMM returns the same n + 2
+  bytes (checked at 32 and 200 bytes).
+- 0x0E0B (Disconnect Port) to 10.253.0.1 with body `43 01 00 00` (LE
+  port 323) returns status 0 and closes an open telnet session on that
+  port at once.
