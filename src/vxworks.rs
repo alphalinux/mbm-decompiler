@@ -81,11 +81,10 @@ impl SymbolTable {
     /// or `u32::MAX` for the last one.
     pub fn extent(&self, name: &str) -> Option<(u32, u32)> {
         let (&start, _) = self.symbols.iter().find(|(_, s)| s.name == name)?;
-        let after = (std::ops::Bound::Excluded(start), std::ops::Bound::Unbounded);
         let end = self
             .symbols
-            .range(after)
-            .next()
+            .range(start..)
+            .nth(1)
             .map_or(u32::MAX, |(&va, _)| va);
         Some((start, end))
     }
