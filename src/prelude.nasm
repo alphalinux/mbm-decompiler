@@ -170,24 +170,85 @@ VXSYM_BSS	equ 0x00090000
 	dd	%1, %2
 %endmacro
 
-; SDR_ENTRY: 32-byte Sdrr record with a printable name.
-; {magic, d1, d2, d3, name_str}: name padded to 16 bytes with NUL.
-%macro SDR_ENTRY 5
-	dd	%1
-	dd	%2, %3, %4
-%%s:
-	db	%5, 0
-	times 16-($ - %%s) db 0
+; IPMI entity IDs: what a sensor or FRU belongs to.
+IPMI_MANAGEMENT_MODULE	equ 0x06
+IPMI_SYSTEM_BOARD	equ 0x07
+IPMI_PROCESSOR_MODULE	equ 0x09
+IPMI_POWER_SUPPLY	equ 0x0a
+IPMI_OTHER_BOARD	equ 0x11
+IPMI_POWER_UNIT		equ 0x13
+IPMI_MEMORY_DEVICE	equ 0x20
+
+; IPMI device types: EEPROMs (IPMI v1.5, Table 37-12).
+IPMI_24C01		equ 0x08
+IPMI_24C02		equ 0x09
+IPMI_24C04		equ 0x0a
+IPMI_24C08		equ 0x0b
+IPMI_24C16		equ 0x0c
+IPMI_24C32		equ 0x0e
+IPMI_24C64		equ 0x0f
+
+; SDR_FRU: 32-byte IPMI FRU Device Locator Record (SDR type 0x11, IPMI v1.5
+; Table 37-7) of an EEPROM on a private bus of the MBM.
+; {FRU ID, bus, device type, entity, instance, name}
+; The name is padded to 16 bytes with NUL.
+%macro SDR_FRU 6
+%%rec:
+	dw	0x5aa5				; record ID
+	db	0x01, 0x11			; SDR version, record type
+	db	%%end - %%rec - 5		; record length
+	db	0x20, %1			; accessed through the MBM
+	db	0x80 | %2			; logical device, LUN 0
+	db	0x00, 0x00			; channel, reserved
+	db	%3, 0x02			; modifier: IPMI FRU inventory
+	db	%4, %5, 0x00
+	db	0xc0 | (%%end - %%name)		; name: 8-bit ASCII
+%%name:
+	db	%6
+%%end:
+	times 16 - (%%end - %%name) db 0
 %endmacro
 
-; SDR_ENTRY_RAW: 32-byte Sdrr record without a printable name.
-; {magic, d1, d2, d3, val}: val is the first dword of the name field;
-; the remaining 12 bytes of the name field are all zeros.
-%macro SDR_ENTRY_RAW 5
-	dd	%1
-	dd	%2, %3, %4
-	dd	%5
-	times 12 db 0
+; SDR_MC: 32-byte IPMI Management Controller Device Locator Record (SDR type
+; 0x12). This is the IPMI v1.0 layout: v1.5 (Table 37-8) adds a channel number
+; after the address.
+; {address, init, capabilities, entity, instance, name}
+; capabilities: bit 0 sensors, 1 SDR repository, 2 SEL, 3 FRU inventory,
+; 4 event receiver, 5 event generator, 6 bridge, 7 chassis device.
+%macro SDR_MC 6
+%%rec:
+	dw	0x5aa5				; record ID
+	db	0x01, 0x12			; SDR version, record type
+	db	%%end - %%rec - 5		; record length
+	db	%1, %2, %3
+	times 4 db 0				; reserved
+	db	%4, %5, 0x00
+	db	0xc0 | (%%end - %%name)		; name: 8-bit ASCII
+%%name:
+	db	%6
+%%end:
+	times 16 - (%%end - %%name) db 0
+%endmacro
+
+; SDR_OEM: IPMI OEM record (SDR type 0xc0), padded to a multiple of 16 bytes.
+; {subtype, data...}
+; SDR_OEM_REVISION: {major, minor, ?} of the table, which InitSdrr prints.
+; SDR_OEM_LM80: {owner, I2C address, bus, entity, ?...}. The MBM does not read
+; these. The fields are inferred: the buses match those of the FRU records.
+; SDR_OEM_THERMAL_OVERRIDE: the argument of IpmiSetThermalOverride.
+SDR_OEM_REVISION		equ 0x00
+SDR_OEM_LM80			equ 0x01
+SDR_OEM_THERMAL_OVERRIDE	equ 0x02
+%macro SDR_OEM 2+
+%%rec:
+	dw	0x5aa5				; record ID
+	db	0x01, 0xc0			; SDR version, record type
+	db	%%end - %%rec - 5		; record length
+	db	0xe8, 0x00, 0x00		; manufacturer ID: Compaq
+	db	%1
+	db	%2
+%%end:
+	times (16 - (%%end - %%rec) % 16) % 16 db 0
 %endmacro
 
 ; MVFLASH_CMD: a flash command {unlock, cmd, confirm}. The command bytes are

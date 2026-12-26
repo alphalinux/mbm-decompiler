@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The IPMI Full Sensor Records of the firmware's `Sdrr` table, one for each
-//! voltage and temperature that an LM80 measures.
+//! The IPMI Sensor Data Records of the firmware's `Sdrr` table.
 //!
-//! The layout and the reading conversion are those of Table 37-1, "Full
+//! A Full Sensor Record describes each voltage and temperature that an LM80
+//! measures. Its layout and reading conversion are those of Table 37-1, "Full
 //! Sensor Record - SDR Type 01h", and section 30.3 of the IPMI v1.5
-//! specification. The firmware stores 0x5aa5 as the record ID and 0x01 as
-//! the SDR version.
+//! specification. Locator records (Tables 37-7 and 37-8) describe the FRU
+//! EEPROMs and the MBM itself, and OEM records hold the rest.
+//!
+//! The firmware stores 0x5aa5 as the record ID and 0x01, for IPMI v1.0, as
+//! the SDR version. Records start at multiples of 16 bytes.
 
 use crate::firmware::is_printable;
 use crate::format::escape_for_nasm;
@@ -20,6 +23,16 @@ const HEADER_LEN: usize = 5;
 const RECORD_START: [u8; 3] = [0xa5, 0x5a, 0x01];
 
 const TYPE_FULL_SENSOR: u8 = 0x01;
+const TYPE_FRU_LOCATOR: u8 = 0x11;
+const TYPE_MC_LOCATOR: u8 = 0x12;
+const TYPE_OEM: u8 = 0xc0;
+
+/// The size of a locator record and of its name field.
+const LOCATOR_LEN: usize = 32;
+const LOCATOR_NAME_OFF: usize = 16;
+
+/// The manufacturer ID of the OEM records: 232, Compaq.
+const COMPAQ: [u8; 3] = [0xe8, 0x00, 0x00];
 
 /// The sensor owner's I2C address (the BMC's) and LUN.
 const OWNER: [u8; 2] = [0x20, 0x00];
@@ -182,6 +195,120 @@ impl<'a> FullSensor<'a> {
     }
 }
 
+/// The prelude's name for an IPMI entity ID.
+fn entity_name(id: u8) -> String {
+    match id {
+        0x06 => "IPMI_MANAGEMENT_MODULE".to_string(),
+        0x07 => "IPMI_SYSTEM_BOARD".to_string(),
+        0x09 => "IPMI_PROCESSOR_MODULE".to_string(),
+        0x0a => "IPMI_POWER_SUPPLY".to_string(),
+        0x11 => "IPMI_OTHER_BOARD".to_string(),
+        0x13 => "IPMI_POWER_UNIT".to_string(),
+        0x20 => "IPMI_MEMORY_DEVICE".to_string(),
+        _ => format!("{id:#04x}"),
+    }
+}
+
+/// The prelude's name for an IPMI device type that is an EEPROM.
+fn eeprom_name(device: u8) -> Option<&'static str> {
+    Some(match device {
+        0x08 => "IPMI_24C01",
+        0x09 => "IPMI_24C02",
+        0x0a => "IPMI_24C04",
+        0x0b => "IPMI_24C08",
+        0x0c => "IPMI_24C16",
+        0x0e => "IPMI_24C32",
+        0x0f => "IPMI_24C64",
+        _ => return None,
+    })
+}
+
+/// The row for the locator or OEM record at the start of `data`, and the
+/// bytes it covers. None if the macro would not reproduce them.
+pub fn record_row(data: &[u8]) -> Option<(usize, String)> {
+    let (start, _) = data.split_first_chunk::<HEADER_LEN>()?;
+    if start[..3] != RECORD_START {
+        return None;
+    }
+    let end = HEADER_LEN + usize::from(start[4]);
+    let len = end.next_multiple_of(16);
+    let record = data.get(..len)?;
+    if record[end..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let text = match start[3] {
+        TYPE_FRU_LOCATOR => fru_locator_row(record.try_into().ok()?, end)?,
+        TYPE_MC_LOCATOR => mc_locator_row(record.try_into().ok()?, end)?,
+        TYPE_OEM => oem_row(&record[HEADER_LEN..end])?,
+        _ => return None,
+    };
+    Some((len, text))
+}
+
+/// The name of a locator record that ends at `end`, if its type/length code
+/// agrees.
+fn locator_name(r: &[u8; LOCATOR_LEN], end: usize) -> Option<String> {
+    let name = r.get(LOCATOR_NAME_OFF..end)?;
+    let valid = !name.is_empty()
+        && r[15] == NAME_ASCII | name.len() as u8
+        && name.iter().all(|&b| is_printable(b));
+    valid.then(|| escape_for_nasm(name))
+}
+
+/// SDR_FRU: an EEPROM with FRU data, on a private bus of the MBM.
+fn fru_locator_row(r: &[u8; LOCATOR_LEN], end: usize) -> Option<String> {
+    let name = locator_name(r, end)?;
+    // Logical device at LUN 0, channel 0, reserved; and "IPMI FRU
+    // Inventory", OEM.
+    if r[5] != OWNER[0] || r[7] & 0xf8 != 0x80 || r[8..10] != [0, 0] || r[11] != 2 || r[14] != 0 {
+        return None;
+    }
+    let device = eeprom_name(r[10]).map_or_else(|| format!("{:#04x}", r[10]), str::to_string);
+    Some(format!(
+        "SDR_FRU\t{:#04x}, {}, {device}, {}, {}, {name}",
+        r[6],
+        r[7] & 7,
+        entity_name(r[12]),
+        r[13],
+    ))
+}
+
+/// SDR_MC: a management controller, in the IPMI v1.0 layout, which lacks the
+/// channel number of v1.5.
+fn mc_locator_row(r: &[u8; LOCATOR_LEN], end: usize) -> Option<String> {
+    let name = locator_name(r, end)?;
+    if r[8..12] != [0; 4] || r[14] != 0 {
+        return None;
+    }
+    Some(format!(
+        "SDR_MC\t{:#04x}, {:#04x}, {:#04x}, {}, {}, {name}",
+        r[5],
+        r[6],
+        r[7],
+        entity_name(r[12]),
+        r[13],
+    ))
+}
+
+/// SDR_OEM: the `body` of an OEM record is the manufacturer ID, a subtype and
+/// its data.
+fn oem_row(body: &[u8]) -> Option<String> {
+    let (&subtype, data) = body.strip_prefix(&COMPAQ)?.split_first()?;
+    let hex = |d: &[u8]| d.iter().map(|b| format!(", {b:#04x}")).collect::<String>();
+    Some(match (subtype, data) {
+        (0, &[major, minor, rest]) => {
+            format!("SDR_OEM\tSDR_OEM_REVISION, {major}, {minor:#x}, {rest:#04x}")
+        }
+        (1, &[owner, addr, bus, entity, ref rest @ ..]) => format!(
+            "SDR_OEM\tSDR_OEM_LM80, {owner:#04x}, {addr:#04x}, {bus}, {}{}",
+            entity_name(entity),
+            hex(rest),
+        ),
+        (2, &[on]) => format!("SDR_OEM\tSDR_OEM_THERMAL_OVERRIDE, {on}"),
+        _ => format!("SDR_OEM\t{subtype:#04x}{}", hex(data)),
+    })
+}
+
 /// The SDR_SENSOR row, after a comment with its readings converted, for the
 /// Full Sensor Record `r`. None if `r` is not one that the macro reproduces.
 pub fn full_sensor_row(r: &[u8; FULL_SENSOR_LEN]) -> Option<String> {
@@ -201,12 +328,12 @@ pub fn full_sensor_row(r: &[u8; FULL_SENSOR_LEN]) -> Option<String> {
         u => format!("{u:#04x}"),
     };
     Some(format!(
-        "; {}\n\tSDR_SENSOR\t{:#04x}, {:#04x}, {:#04x}, {:#04x}, {:#04x}, {sensor_type}, \
+        "; {}\n\tSDR_SENSOR\t{:#04x}, {}, {:#04x}, {:#04x}, {:#04x}, {sensor_type}, \
          {:#06x}, {:#06x}, {:#06x}, {:#04x}, {unit}, {}, {}, {}, {}, \
          {:#04x}, {:#04x}, {:#04x}, {:#04x}, {:#04x}, {}",
         s.describe(),
         s.number,
-        s.entity,
+        entity_name(s.entity),
         s.instance,
         s.init,
         s.caps,
@@ -264,6 +391,48 @@ mod tests {
             let mut r = record();
             r[i] ^= 0x40;
             assert!(full_sensor_row(&r).is_none(), "byte {i}");
+        }
+    }
+
+    const BASE_IO_CARD: [u8; 32] = [
+        0xa5, 0x5a, 0x01, 0x11, 0x17, 0x20, 0x00, 0x80, 0x00, 0x00, 0x09, 0x02, 0x06, 0x00, 0x00,
+        0xcc, 0x42, 0x61, 0x73, 0x65, 0x20, 0x49, 0x4f, 0x20, 0x43, 0x61, 0x72, 0x64, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+
+    /// The record of the LM80 on the Base IO Card.
+    const BIO_LM80: [u8; 32] = [
+        0xa5, 0x5a, 0x01, 0xc0, 0x0c, 0xe8, 0x00, 0x00, 0x01, 0x20, 0x50, 0x00, 0x06, 0x01, 0x08,
+        0x0f, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+
+    #[test]
+    fn decodes_locator_and_oem_records() {
+        assert_eq!(
+            record_row(&BASE_IO_CARD),
+            Some((
+                32,
+                "SDR_FRU\t0x00, 0, IPMI_24C02, IPMI_MANAGEMENT_MODULE, 0, `Base IO Card`"
+                    .to_string()
+            ))
+        );
+        assert_eq!(
+            record_row(&BIO_LM80),
+            Some((
+                32,
+                "SDR_OEM\tSDR_OEM_LM80, 0x20, 0x50, 0, IPMI_MANAGEMENT_MODULE, 0x01, 0x08, 0x0f, 0x01"
+                    .to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn rejects_locators_the_macro_would_change() {
+        for i in [0, 2, 4, 5, 7, 8, 9, 11, 14, 15, 31] {
+            let mut r = BASE_IO_CARD;
+            r[i] ^= 0x40;
+            assert_eq!(record_row(&r), None, "byte {i}");
         }
     }
 }

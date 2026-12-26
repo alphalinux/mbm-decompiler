@@ -14,10 +14,10 @@ use crate::annotations::Annotations;
 use crate::constants::Constants;
 use crate::discover::{CodeMap, is_emu387_entry, nop_jmp_len, padding_nop_len};
 use crate::firmware::{
-    Firmware, cstring_len, is_db_text_byte, is_printable, read_dwords, read_u32_le, text_run_len,
+    Firmware, cstring_len, is_db_text_byte, read_dwords, read_u32_le, text_run_len,
 };
 use crate::format::{SymbolMap, escape_for_nasm, format_instruction, label_for_va, sanitize_sym};
-use crate::sdr::{FULL_SENSOR_LEN, full_sensor_row};
+use crate::sdr::{FULL_SENSOR_LEN, full_sensor_row, record_row};
 use crate::vxworks::{
     SMV_ENTRY_LEN, SYM_TYPE_BSS, SYM_TYPE_DATA, SYM_TYPE_TEXT, SYMTAB_ENTRY_LEN, SymbolTable,
 };
@@ -797,28 +797,10 @@ impl RowSite<'_> {
         })
     }
 
-    /// SDR_ENTRY / SDR_ENTRY_RAW: 32-byte Sdrr record of a known type, with
-    /// a printable name (SDR_ENTRY) or a raw dword and 12 zero bytes
-    /// (SDR_ENTRY_RAW).
+    /// SDR_FRU, SDR_MC, SDR_OEM: the other IPMI records of the Sdrr table.
     fn sdr_entry(&self) -> Option<DataRow> {
-        if !self.fits_named(32) {
-            return None;
-        }
-        let [magic, d1, d2, d3]: [u32; 4] = self.dwords();
-        if !matches!(magic, 0x1101_5aa5 | 0x1201_5aa5 | 0xc001_5aa5) {
-            return None;
-        }
-        let name_field = &self.ctx.fw.content[self.off + 16..self.off + 32];
-        let head = format!("{magic:#010x}, {d1:#010x}, {d2:#010x}, {d3:#010x}");
-        let text = if let Some(name) = padded_name(name_field, is_printable) {
-            format!("SDR_ENTRY\t{head}, {}", escape_for_nasm(name))
-        } else if name_field[4..].iter().all(|&b| b == 0) {
-            let val = read_u32_le(name_field, 0);
-            format!("SDR_ENTRY_RAW\t{head}, {val:#010x}")
-        } else {
-            return None;
-        };
-        Some(DataRow::new(32, text))
+        let (len, text) = record_row(&self.ctx.fw.content[self.off..])?;
+        self.fits_named(len).then(|| DataRow::new(len, text))
     }
 
     /// SDR_SENSOR: an IPMI Full Sensor Record of the Sdrr table.
