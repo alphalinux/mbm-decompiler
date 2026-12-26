@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result};
 
 use crate::annotations::Annotations;
+use crate::constants::Constants;
 use crate::discover::{CodeMap, is_emu387_entry, nop_jmp_len, padding_nop_len};
 use crate::firmware::{
     Firmware, cstring_len, is_db_text_byte, read_dwords, read_u32_le, text_run_len,
@@ -1222,6 +1223,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         out: String::new(),
         ctx,
         sym_map: &sym_map,
+        constants: Constants::new(ctx.fw, ctx.symtab),
     };
 
     let callers = collect_callers(ctx);
@@ -1335,6 +1337,7 @@ struct Emitter<'a> {
     out: String,
     ctx: &'a OutputContext<'a>,
     sym_map: &'a SymbolMap<'a>,
+    constants: Constants,
 }
 
 impl Emitter<'_> {
@@ -1511,11 +1514,13 @@ impl Emitter<'_> {
         let mut raw_hex = hex.join(" ");
         // Name a known EV7 CSR offset immediate after the bytes,
         // where tools/check_classification.py stops reading hex.
-        // Likewise a standard PC I/O port.
+        // Likewise a standard PC I/O port, and the constants that
+        // constants.rs can name.
         let next = insns.get(&(off + insn_len));
         let name = crate::csr::csr_immediate_name(insn)
             .map(str::to_string)
-            .or_else(|| crate::ioport::io_port_name(insn, next, sym_map));
+            .or_else(|| crate::ioport::io_port_name(insn, next, sym_map))
+            .or_else(|| self.constants.name(ctx.fw, insns, off, sym_map));
         if let Some(name) = name {
             write!(raw_hex, "  {name}").unwrap();
         }
