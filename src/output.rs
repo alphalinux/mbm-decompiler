@@ -852,6 +852,8 @@ impl RowSite<'_> {
             "PcoCmdTbl" => self.pco_cmd_entry(),
             "ocp_initialized" => self.ocp_entry(),
             "statTbl" => self.stat_entry(),
+            // The last global before the static tables of the flash driver.
+            "sysCpuId" => self.mvflash_cmd(),
             "mbm_table" | "blank_table" => self.mbm_entry(),
             "diag_param_labels" => self.diag_param(),
             _ => None,
@@ -925,6 +927,20 @@ impl RowSite<'_> {
         let d: [u32; 3] = self.named_dwords()?;
         (d[0] >> 24 == 0x02 && d[1] == 0 && self.is_va(d[2])).then(|| {
             let text = format!("OCP_ENTRY\t{:#010x}, {}", d[0], self.name(d[2]));
+            DataRow::new(12, text)
+        })
+    }
+
+    /// MVFLASH_CMD: a command of the AMD flash command set, 3 dwords {unlock,
+    /// cmd, confirm}. `unlock` counts the unlock sequences that precede it;
+    /// the command bytes are repeated for the chips on the 32-bit bus.
+    fn mvflash_cmd(&self) -> Option<DataRow> {
+        let [unlock, cmd, confirm]: [u32; 3] = self.named_dwords()?;
+        let byte = cmd as u8;
+        let known = matches!(byte, 0x30 | 0x80 | 0x90 | 0xa0 | 0xb0 | 0xf0);
+        let repeated = cmd == u32::from_le_bytes([byte; 4]);
+        (unlock <= 2 && known && repeated && matches!(confirm, 0 | 0x3030_3030)).then(|| {
+            let text = format!("MVFLASH_CMD\t{unlock}, {byte:#04x}, {:#04x}", confirm as u8);
             DataRow::new(12, text)
         })
     }

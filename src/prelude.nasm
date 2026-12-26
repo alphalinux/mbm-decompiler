@@ -190,6 +190,12 @@ VXSYM_BSS	equ 0x00090000
 	times 12 db 0
 %endmacro
 
+; MVFLASH_CMD: a flash command {unlock, cmd, confirm}. The command bytes are
+; repeated for the chips on the 32-bit bus.
+%macro MVFLASH_CMD 3
+	dd	%1, %2 * 0x01010101, %3 * 0x01010101
+%endmacro
+
 ; LM80_ENTRY: 64-byte Sdrr full-sensor record (magic 0x01015aa5).
 ; {d1..d11, name_str}: 11 data dwords then 16-byte null-padded name.
 %macro LM80_ENTRY 12
