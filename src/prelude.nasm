@@ -196,14 +196,48 @@ VXSYM_BSS	equ 0x00090000
 	dd	%1, %2 * 0x01010101, %3 * 0x01010101
 %endmacro
 
-; LM80_ENTRY: 64-byte Sdrr full-sensor record (magic 0x01015aa5).
-; {d1..d11, name_str}: 11 data dwords then 16-byte null-padded name.
-%macro LM80_ENTRY 12
-	dd	0x01015aa5
-	dd	%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11
-%%s:
-	db	%12, 0
-	times 16-($ - %%s) db 0
+; IPMI sensor types and units.
+IPMI_TEMPERATURE	equ 0x01
+IPMI_VOLTAGE		equ 0x02
+IPMI_DEGREES_C		equ 0x01
+IPMI_VOLTS		equ 0x04
+
+; SDR_SENSOR: 64-byte IPMI Full Sensor Record (SDR type 0x01, IPMI v1.5
+; Table 37-1).
+; {number, entity, instance, init, caps, type, assert, deassert, thresholds,
+;  units1, unit, M, B, Rexp, Bexp, nominal, upper_nr, upper_crit, lower_crit,
+;  oem, name}
+; assert, deassert: event and threshold reading masks. thresholds: masks of
+; the readable (low byte) and settable ones. A reading x converts to
+; (M * x + B * 10^Bexp) * 10^Rexp. The name is padded to 16 bytes with NUL.
+%macro SDR_SENSOR 21
+%%rec:
+	dw	0x5aa5				; record ID
+	db	0x01, 0x01			; SDR version, record type
+	db	%%end - %%rec - 5		; record length
+	db	0x20, 0x00			; owner: BMC, LUN 0
+	db	%1, %2, %3, %4, %5, %6
+	db	0x01				; event/reading type: threshold
+	dw	%7, %8, %9
+	db	%10, %11, 0x00			; units, no modifier unit
+	db	0x00				; linearization: linear
+	db	(%12) & 0xff, ((%12) >> 2) & 0xc0
+	db	(%13) & 0xff, ((%13) >> 2) & 0xc0
+	db	0x00				; accuracy
+	db	(((%14) & 0xf) << 4) | ((%15) & 0xf)
+	db	0x01				; the nominal reading is given
+	db	%16, 0x00, 0x00			; nominal, normal max, min
+	db	0xff, 0x00			; sensor max, min
+	db	%17, %18, 0x00			; upper: nr, critical, nc
+	db	0x00, %19, 0x00			; lower: nr, critical, nc
+	db	0x00, 0x00			; hysteresis
+	times 2 db 0				; reserved
+	db	%20
+	db	0xc0 | (%%end - %%name)		; name: 8-bit ASCII
+%%name:
+	db	%21
+%%end:
+	times 16 - (%%end - %%name) db 0
 %endmacro
 
 ; FRU_ENTRY: one row of a FRU descriptor table {name_ptr, fru_code}.

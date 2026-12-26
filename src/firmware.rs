@@ -105,6 +105,11 @@ pub fn is_db_text_byte(b: u8) -> bool {
     matches!(b, 0x07..=0x0d | 0x20..=0x7e)
 }
 
+/// True for printable ASCII, space included.
+pub fn is_printable(b: u8) -> bool {
+    matches!(b, 0x20..=0x7e)
+}
+
 /// Length of the run of bytes starting at `off` that `text` accepts.
 pub fn text_run_len(content: &[u8], off: usize, text: fn(u8) -> bool) -> usize {
     content

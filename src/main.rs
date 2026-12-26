@@ -19,6 +19,7 @@ mod ioport;
 mod labels;
 mod mmcr;
 mod output;
+mod sdr;
 mod vxworks;
 mod x86;
 

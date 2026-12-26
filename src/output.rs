@@ -14,9 +14,10 @@ use crate::annotations::Annotations;
 use crate::constants::Constants;
 use crate::discover::{CodeMap, is_emu387_entry, nop_jmp_len, padding_nop_len};
 use crate::firmware::{
-    Firmware, cstring_len, is_db_text_byte, read_dwords, read_u32_le, text_run_len,
+    Firmware, cstring_len, is_db_text_byte, is_printable, read_dwords, read_u32_le, text_run_len,
 };
 use crate::format::{SymbolMap, escape_for_nasm, format_instruction, label_for_va, sanitize_sym};
+use crate::sdr::{FULL_SENSOR_LEN, full_sensor_row};
 use crate::vxworks::{
     SMV_ENTRY_LEN, SYM_TYPE_BSS, SYM_TYPE_DATA, SYM_TYPE_TEXT, SYMTAB_ENTRY_LEN, SymbolTable,
 };
@@ -292,14 +293,9 @@ fn padded_name(field: &[u8], name_byte: impl Fn(u8) -> bool) -> Option<&[u8]> {
     (name.iter().all(|&b| name_byte(b)) && pad.iter().all(|&b| b == 0)).then_some(name)
 }
 
-/// True for printable ASCII, space included.
-fn is_printable(b: u8) -> bool {
-    matches!(b, 0x20..=0x7e)
-}
-
-/// A fixed-width data row: the macro line and the bytes it covers.
+/// A fixed-width data row: its text and the bytes it covers.
 struct DataRow {
-    /// The macro line, without its leading tab.
+    /// The row's text, without its leading tab.
     text: String,
     len: usize,
     kind: Row,
@@ -628,7 +624,7 @@ impl RowSite<'_> {
             .or_else(|| self.cmd_entry())
             .or_else(|| self.cmd_group())
             .or_else(|| self.sdr_entry())
-            .or_else(|| self.lm80_entry())
+            .or_else(|| self.sensor_entry())
             .or_else(|| self.named_table_row())
     }
 
@@ -825,18 +821,13 @@ impl RowSite<'_> {
         Some(DataRow::new(32, text))
     }
 
-    /// LM80_ENTRY: 64-byte Sdrr full-sensor record (magic 0x01015aa5):
-    /// the magic, 11 dwords, and a 16-byte NUL-padded name.
-    fn lm80_entry(&self) -> Option<DataRow> {
-        if !self.fits_named(64) || self.dwords::<1>() != [0x0101_5aa5] {
+    /// SDR_SENSOR: an IPMI Full Sensor Record of the Sdrr table.
+    fn sensor_entry(&self) -> Option<DataRow> {
+        if !self.fits_named(FULL_SENSOR_LEN) {
             return None;
         }
-        let content = &self.ctx.fw.content;
-        let name = padded_name(&content[self.off + 48..self.off + 64], is_printable)?;
-        let dwords: [u32; 11] = read_dwords(content, self.off + 4);
-        let args = hex_list(&dwords);
-        let name = escape_for_nasm(name);
-        Some(DataRow::new(64, format!("LM80_ENTRY\t{args}, {name}")))
+        let record = self.ctx.fw.content[self.off..].first_chunk()?;
+        Some(DataRow::new(FULL_SENSOR_LEN, full_sensor_row(record)?))
     }
 
     /// The row at `off` of the table that `sym.name` identifies, if it has
