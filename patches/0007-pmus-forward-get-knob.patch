@@ -12,7 +12,7 @@ tool uses. Host-sent 0x0A02 stops working; the MBM CLI is unaffected.
 
 --- a/output/firmware.nasm
 +++ b/output/firmware.nasm
-@@ -498542,7 +498542,7 @@
+@@ -498649,7 +498649,7 @@
  	PMUS_ENTRY	0x0002090a, pmus_forward
  	PMUS_ENTRY	0x0002090b, pmus_forward
  	PMUS_ENTRY	0x00020a01, pmus_forward

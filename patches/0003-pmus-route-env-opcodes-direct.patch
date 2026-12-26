@@ -26,7 +26,7 @@ These stay forwarded:
 
 --- a/output/firmware.nasm
 +++ b/output/firmware.nasm
-@@ -498530,15 +498530,15 @@
+@@ -498637,15 +498637,15 @@
  	PMUS_ENTRY	0x00020502, pmus_forward
  	PMUS_ENTRY	0x00020901, pmus_forward
  	PMUS_ENTRY	0x00020902, pmus_forward

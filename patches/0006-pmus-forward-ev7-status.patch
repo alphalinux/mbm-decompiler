@@ -15,7 +15,7 @@ which has no handler on the MBM or the CMM.
 
 --- a/output/firmware.nasm
 +++ b/output/firmware.nasm
-@@ -498549,8 +498549,8 @@
+@@ -498656,8 +498656,8 @@
  	PMUS_ENTRY	0x00020e05, pmus_forward	; PATCH: forward 0x0E05 READ in place of the duplicate 0x0506.
  	PMUS_ENTRY	0x00020e0a, pmus_forward
  	PMUS_ENTRY	0x00020415, pmus_forward

@@ -15,7 +15,7 @@ keeps its size.
 
 --- a/output/firmware.nasm
 +++ b/output/firmware.nasm
-@@ -349995,7 +349995,7 @@
+@@ -350113,7 +350113,7 @@
  	call	bzero					; e8 55 a6 fc ff
  	add	esp,8					; 83 c4 08
  	mov	byte [ebp-0xf],2			; c6 45 f1 02
@@ -24,7 +24,7 @@ keeps its size.
  	push	0x10					; 6a 10
  	push	ebx					; 53
  	mov	eax,[esi+0xb4]				; 8b 86 b4 00 00 00
-@@ -350006,8 +350006,8 @@
+@@ -350124,8 +350124,8 @@
  	je	short L_0x0021da00			; 74 11
  	mov	eax,esi					; 89 f0
  	jmp	short L_0x0021da17			; eb 24

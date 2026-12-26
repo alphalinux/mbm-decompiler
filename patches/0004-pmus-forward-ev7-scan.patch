@@ -19,7 +19,7 @@ it.
 
 --- a/output/firmware.nasm
 +++ b/output/firmware.nasm
-@@ -498522,7 +498522,7 @@
+@@ -498629,7 +498629,7 @@
  	PMUS_ENTRY	0x00020801, pmus_forward
  	PMUS_ENTRY	0x00020802, pmus_forward
  	PMUS_ENTRY	0x00020803, pmus_forward
@@ -28,7 +28,7 @@ it.
  	PMUS_ENTRY	0x00020506, pmus_forward
  	PMUS_ENTRY	0x00020310, pmus_forward
  	PMUS_ENTRY	0x00020311, pmus_forward
-@@ -498531,7 +498531,7 @@
+@@ -498638,7 +498638,7 @@
  	PMUS_ENTRY	0x00020901, pmus_forward
  	PMUS_ENTRY	0x00020902, pmus_forward
  	PMUS_ENTRY	0x00010903, pmus_direct	; PATCH: route 0x0903 direct to the MBM.

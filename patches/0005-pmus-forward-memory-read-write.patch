@@ -24,7 +24,7 @@ caller in the MBM image.
 
 --- a/output/firmware.nasm
 +++ b/output/firmware.nasm
-@@ -498521,7 +498521,7 @@
+@@ -498628,7 +498628,7 @@
  	PMUS_ENTRY	0x00020321, pmus_forward
  	PMUS_ENTRY	0x00020801, pmus_forward
  	PMUS_ENTRY	0x00020802, pmus_forward
@@ -33,7 +33,7 @@ caller in the MBM image.
  	PMUS_ENTRY	0x0002050a, pmus_forward	; PATCH: forward 0x050A (EV7 scan dump) in place of 0x0804 Disable Test Version.
  	PMUS_ENTRY	0x00020506, pmus_forward
  	PMUS_ENTRY	0x00020310, pmus_forward
-@@ -498546,7 +498546,7 @@
+@@ -498653,7 +498653,7 @@
  	PMUS_ENTRY	0x00020b02, pmus_forward
  	PMUS_ENTRY	0x00020b04, pmus_forward
  	PMUS_ENTRY	0x00020b03, pmus_forward
