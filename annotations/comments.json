@@ -1,3 +1,4 @@
 {
-    "0x00126070": "Forwards to the packet's own destination ([pkt+4]); a request addressed to the PMUS (10.253.0.1) comes back here and loops"
+    "0x00126070": "Forwards to the packet's own destination ([pkt+4]); a request addressed to the PMUS (10.253.0.1) comes back here and loops",
+    "0x001b9a38": "Called only on micro type 7 (SYSINFO & 0x1f == 0x15); elsewhere the SDR repository is never set up"
 }
