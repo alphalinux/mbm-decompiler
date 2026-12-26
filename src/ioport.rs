@@ -2,7 +2,8 @@
 //! Names for the standard PC I/O ports that the firmware accesses: the
 //! 8259A interrupt controllers, the 8254 timer and the two 16550 UARTs, which
 //! the Elan SC520 integrates at their PC/AT addresses, and the POST code
-//! port 0x80. Board-specific ports stay numeric.
+//! port 0x80. Board-specific ports stay numeric, but for the board revision
+//! of the MBM.
 
 use iced_x86::{Instruction, Mnemonic};
 
@@ -25,13 +26,15 @@ const PORT_HELPERS: &[&str] = &[
     "sysOutLongString",
     "sysOutWord",
     "sysOutWordString",
+    "sysReadMBMcsr",
 ];
 
 /// The 16550 UART registers, by offset from the port base. Offset 0 is RBR
 /// on reads and THR on writes, offset 2 IIR on reads and FCR on writes.
 const UART_REGS: [&str; 8] = ["DATA", "IER", "IIR_FCR", "LCR", "MCR", "LSR", "MSR", "SCR"];
 
-/// The name of the I/O port `port`, if it is one of the standard ones.
+/// The name of the I/O port `port`, if it is one of the standard ones or the
+/// MBM's board revision.
 fn port_name(port: u32) -> Option<String> {
     let fixed = match port {
         0x20 => "PIC1_CMD",
@@ -43,6 +46,8 @@ fn port_name(port: u32) -> Option<String> {
         0x42 => "PIT_CNT2",
         0x43 => "PIT_MODE",
         0x80 => "POST_CODE",
+        // hal_init derives hal_rev, the index into mbm_table, from it.
+        0x32b => "MBM_BOARD_REV",
         0x3f8..=0x3ff => return Some(format!("COM1_{}", UART_REGS[(port - 0x3f8) as usize])),
         0x2f8..=0x2ff => return Some(format!("COM2_{}", UART_REGS[(port - 0x2f8) as usize])),
         _ => return None,
