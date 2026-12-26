@@ -210,7 +210,7 @@ fn entity_name(id: u8) -> String {
 }
 
 /// The prelude's name for an IPMI device type that is an EEPROM.
-fn eeprom_name(device: u8) -> Option<&'static str> {
+pub fn eeprom_name(device: u8) -> Option<&'static str> {
     Some(match device {
         0x08 => "IPMI_24C01",
         0x09 => "IPMI_24C02",

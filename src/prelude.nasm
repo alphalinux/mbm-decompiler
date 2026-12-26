@@ -188,6 +188,13 @@ IPMI_24C16		equ 0x0c
 IPMI_24C32		equ 0x0e
 IPMI_24C64		equ 0x0f
 
+; EEPROM_ENTRY: 16-byte row of eepromTable.
+; {size in bytes, IPMI device type, ?}
+; The firmware only searches for the device type; it reads no other field.
+%macro EEPROM_ENTRY 3
+	dd	%1, %2, %3, 0
+%endmacro
+
 ; SDR_FRU: 32-byte IPMI FRU Device Locator Record (SDR type 0x11, IPMI v1.5
 ; Table 37-7) of an EEPROM on a private bus of the MBM.
 ; {FRU ID, bus, device type, entity, instance, name}

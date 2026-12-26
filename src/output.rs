@@ -17,7 +17,7 @@ use crate::firmware::{
     Firmware, cstring_len, is_db_text_byte, read_dwords, read_u32_le, text_run_len,
 };
 use crate::format::{SymbolMap, escape_for_nasm, format_instruction, label_for_va, sanitize_sym};
-use crate::sdr::{FULL_SENSOR_LEN, full_sensor_row, record_row};
+use crate::sdr::{FULL_SENSOR_LEN, eeprom_name, full_sensor_row, record_row};
 use crate::vxworks::{
     SMV_ENTRY_LEN, SYM_TYPE_BSS, SYM_TYPE_DATA, SYM_TYPE_TEXT, SYMTAB_ENTRY_LEN, SymbolTable,
 };
@@ -828,6 +828,7 @@ impl RowSite<'_> {
             "statTbl" => self.stat_entry(),
             // The last global before the static tables of the flash driver.
             "sysCpuId" => self.mvflash_cmd(),
+            "eepromTable" => self.eeprom_entry(),
             "mbm_table" | "blank_table" => self.mbm_entry(),
             "diag_param_labels" => self.diag_param(),
             _ => None,
@@ -916,6 +917,17 @@ impl RowSite<'_> {
         (unlock <= 2 && known && repeated && matches!(confirm, 0 | 0x3030_3030)).then(|| {
             let text = format!("MVFLASH_CMD\t{unlock}, {byte:#04x}, {:#04x}", confirm as u8);
             DataRow::new(12, text)
+        })
+    }
+
+    /// EEPROM_ENTRY: 4-dword row {size, IPMI device type, unknown, 0} of the
+    /// EEPROMs that FRU data can be in, up to a row of zeros.
+    fn eeprom_entry(&self) -> Option<DataRow> {
+        let [size, device, unknown, zero]: [u32; 4] = self.named_dwords()?;
+        let device = eeprom_name(u8::try_from(device).ok()?)?;
+        (zero == 0).then(|| {
+            let text = format!("EEPROM_ENTRY\t{size}, {device}, {unknown}");
+            DataRow::new(16, text)
         })
     }
 
