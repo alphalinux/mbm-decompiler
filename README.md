@@ -49,6 +49,9 @@ also a VxWorks x86 image. The annotations do not cover it.
 - `functions.json`: a function's name override and description (none
   yet)
 - `comments.json`: comments attached to addresses
+- `constants.json`: what the constant in the instruction at an address is,
+  such as a device register or a value written to one; emitted in the
+  comment after the instruction bytes
 - `bit16_entries.json`: a list of entry points of 16-bit code
 
 ## Documentation

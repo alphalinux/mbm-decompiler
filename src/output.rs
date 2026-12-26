@@ -1223,7 +1223,7 @@ pub fn build_asm_string(ctx: &OutputContext) -> String {
         out: String::new(),
         ctx,
         sym_map: &sym_map,
-        constants: Constants::new(ctx.fw, ctx.symtab),
+        constants: Constants::new(ctx.fw, ctx.symtab, &ctx.annotations.constants),
     };
 
     let callers = collect_callers(ctx);
@@ -1337,7 +1337,7 @@ struct Emitter<'a> {
     out: String,
     ctx: &'a OutputContext<'a>,
     sym_map: &'a SymbolMap<'a>,
-    constants: Constants,
+    constants: Constants<'a>,
 }
 
 impl Emitter<'_> {

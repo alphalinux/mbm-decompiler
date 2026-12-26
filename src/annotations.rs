@@ -24,6 +24,9 @@ pub struct Annotations {
     pub labels: HashMap<u32, String>,
     /// comments.json: comment text.
     pub comments: HashMap<u32, String>,
+    /// constants.json: what the constant in the instruction at an address
+    /// is, such as a device register or a value for one.
+    pub constants: HashMap<u32, String>,
     pub bit16_entries: Vec<u32>,
 }
 
@@ -48,6 +51,7 @@ impl Annotations {
             functions: parse_addr_map(load_optional_json(&dir.join("functions.json"))?)?,
             labels: parse_addr_map(load_optional_json(&dir.join("labels.json"))?)?,
             comments: parse_addr_map(load_optional_json(&dir.join("comments.json"))?)?,
+            constants: parse_addr_map(load_optional_json(&dir.join("constants.json"))?)?,
             bit16_entries,
         })
     }

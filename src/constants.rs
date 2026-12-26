@@ -2,8 +2,10 @@
 //! Names for constants that code uses as immediates, emitted in the comment
 //! after the instruction bytes. The operands themselves stay numeric.
 //!
-//! Two sources, in the order they are tried:
+//! Three sources, in the order they are tried:
 //!
+//! - `annotations/constants.json`, by instruction address: device register
+//!   offsets and values, read from the datasheets;
 //! - the arguments of VxWorks and BSD socket calls, by callee and position:
 //!   VxWorks Reference Manual 5.4 and Programmer's Guide 5.4;
 //! - values that identify themselves: BSD `_IOR`/`_IOW` ioctl codes and the
@@ -11,6 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use anyhow::{Result, bail};
 use iced_x86::{Instruction, Mnemonic, OpKind};
 
 use crate::firmware::Firmware;
@@ -416,13 +419,16 @@ fn status_names(fw: &Firmware, symtab: &SymbolTable) -> HashMap<u32, String> {
         .collect()
 }
 
-pub struct Constants {
+pub struct Constants<'a> {
+    by_va: &'a HashMap<u32, String>,
     status: HashMap<u32, String>,
 }
 
-impl Constants {
-    pub fn new(fw: &Firmware, symtab: &SymbolTable) -> Self {
+impl<'a> Constants<'a> {
+    /// `by_va` is constants.json.
+    pub fn new(fw: &Firmware, symtab: &SymbolTable, by_va: &'a HashMap<u32, String>) -> Self {
         Self {
+            by_va,
             status: status_names(fw, symtab),
         }
     }
@@ -432,7 +438,8 @@ impl Constants {
         self.status.get(&v).cloned().or_else(errno)
     }
 
-    /// The name of the constant in the instruction at offset `off`.
+    /// The name of the constant in the instruction at offset `off` and
+    /// address `va`.
     pub fn name(
         &self,
         fw: &Firmware,
@@ -441,6 +448,9 @@ impl Constants {
         sym: &SymbolMap,
     ) -> Option<String> {
         let insn = insns.get(&off)?;
+        if let Some(name) = self.by_va.get(&fw.offset_to_va(off)) {
+            return Some(name.clone());
+        }
         let value = immediate(insn)?;
         if insn.mnemonic() == Mnemonic::Push
             && let Some(name) = self.arg_name(insns, off, value, sym)
@@ -482,6 +492,37 @@ impl Constants {
             Kind::Status => self.status_name(value),
         }
     }
+}
+
+/// Fail on a constants.json entry whose address does not start an instruction
+/// that can hold a constant: one with an immediate or a memory operand, or an
+/// `inc` or `dec`, which step to the next register.
+pub fn check_annotations(
+    fw: &Firmware,
+    insns: &BTreeMap<usize, Instruction>,
+    by_va: &HashMap<u32, String>,
+) -> Result<()> {
+    let has_constant = |insn: &Instruction| {
+        immediate(insn).is_some()
+            || matches!(insn.mnemonic(), Mnemonic::Inc | Mnemonic::Dec)
+            || (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory)
+    };
+    let mut bad: Vec<u32> = (by_va.keys().copied())
+        .filter(|&va| {
+            // CMM3 is loaded elsewhere, so skip addresses outside the image.
+            fw.va_to_offset(va)
+                .is_some_and(|off| !insns.get(&off).is_some_and(has_constant))
+        })
+        .collect();
+    bad.sort_unstable();
+    if let Some(va) = bad.first() {
+        bail!(
+            "constants.json: {} of the addresses do not start an instruction \
+             that can hold a constant, the first {va:#010x} (is this V2.7-7?)",
+            bad.len()
+        );
+    }
+    Ok(())
 }
 
 /// The function that the push at `off` passes an argument to, and which one.

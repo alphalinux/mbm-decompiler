@@ -99,6 +99,7 @@ fn main() -> Result<()> {
 
     let found = discover(&fw, &symtab, &annotations, args.loose);
     let code = CodeMap::new(&fw, &found.code_offsets, &found.bit16_code_offsets);
+    constants::check_annotations(&fw, &code.insns, &annotations.constants)?;
     annotations.add_default_labels(labels::ram_variable_labels(&fw, &symtab, &code));
     let data_bytes = code.is_code.iter().filter(|&&c| !c).count();
     println!(
